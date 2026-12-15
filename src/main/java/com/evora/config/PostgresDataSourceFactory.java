@@ -3,19 +3,18 @@ package com.evora.config;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 
-import javax.sql.DataSource;
-
 public final class PostgresDataSourceFactory {
     private PostgresDataSourceFactory() {
     }
 
-    public static DataSource create(EvoraProperties properties) {
+    public static HikariDataSource create(String jdbcUrl, String username, String password, int poolSize) {
         HikariConfig hikariConfig = new HikariConfig();
-        hikariConfig.setJdbcUrl(properties.postgresJdbcUrl());
-        hikariConfig.setUsername(properties.postgresUser());
-        hikariConfig.setPassword(properties.postgresPassword());
-        hikariConfig.setMaximumPoolSize(properties.postgresPoolSize());
-        hikariConfig.setMinimumIdle(Math.min(2, properties.postgresPoolSize()));
+        hikariConfig.setJdbcUrl(jdbcUrl);
+        hikariConfig.setUsername(username);
+        hikariConfig.setPassword(password);
+        int boundedPool = Math.max(2, poolSize);
+        hikariConfig.setMaximumPoolSize(boundedPool);
+        hikariConfig.setMinimumIdle(Math.min(2, boundedPool));
         hikariConfig.setPoolName("evora-postgres-pool");
         hikariConfig.setAutoCommit(true);
         hikariConfig.setConnectionTimeout(10_000);
