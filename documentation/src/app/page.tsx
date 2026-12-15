@@ -6,7 +6,7 @@ import Navbar from "@/components/Navbar";
 import SearchModal from "@/components/SearchModal";
 import CodeBlock from "@/components/CodeBlock";
 import SkipLockedSimulator from "@/components/SkipLockedSimulator";
-import { ArrowRight, Terminal, Zap, Database, Layers, GitFork } from "lucide-react";
+import { ArrowRight, Terminal, Zap, Database, Layers, ShieldCheck } from "lucide-react";
 
 export default function LandingPage() {
   const [isSearchOpen, setIsSearchOpen] = useState(false);
@@ -34,7 +34,7 @@ export default function LandingPage() {
           </h1>
 
           <p className="mt-8 text-base sm:text-lg text-[#a89d96] max-w-2xl mx-auto font-sans leading-[1.85]">
-            Eliminate Redis and RabbitMQ operational overhead. Execute atomic, non-blocking queue polling, transactional outbox relays, and choreographed sagas inside your existing database.
+            Eliminate Redis and RabbitMQ operational overhead. Execute atomic, non-blocking queue polling, transactional outbox relays, and lease-based crash recovery inside your existing database.
           </p>
 
           {/* CTA Buttons */}
@@ -94,7 +94,7 @@ export default function LandingPage() {
                 SKIP LOCKED
               </h3>
               <p className="text-[#a89d96] text-xs leading-[1.8]">
-                Non-blocking concurrent tuple reservations across 100+ worker threads with zero lock serialization.
+                Non-blocking concurrent tuple reservations across worker threads with zero lock serialization.
               </p>
             </div>
 
@@ -124,13 +124,13 @@ export default function LandingPage() {
 
             <div className="bg-[#121010] border border-borderColor p-6 rounded-lg shadow-sm">
               <div className="w-9 h-9 bg-[#1c1817] border border-borderColor rounded flex items-center justify-center text-stateWarning mb-4 font-mono">
-                <GitFork className="w-4 h-4" />
+                <ShieldCheck className="w-4 h-4" />
               </div>
               <h3 className="font-display font-semibold text-base text-white mb-2">
-                Choreographed Sagas
+                Lease Fencing &amp; Sweeper
               </h3>
               <p className="text-[#a89d96] text-xs leading-[1.8]">
-                Multi-step distributed transactions with automated reverse compensating rollbacks upon step failure.
+                Visibility timeouts automatically requeue crashed jobs while worker fencing blocks stale completions.
               </p>
             </div>
           </div>

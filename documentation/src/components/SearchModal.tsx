@@ -50,7 +50,7 @@ export default function SearchModal({ isOpen, onClose }: SearchModalProps) {
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search WAL mechanics, Spring Boot, Sagas, DLQ..."
+            placeholder="Search SKIP LOCKED, Outbox, Leases, DLQ..."
             className="w-full bg-transparent text-textMain px-3 py-3 text-sm focus:outline-none placeholder-[#6b5f59] font-mono text-xs"
             autoFocus
           />
