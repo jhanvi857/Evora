@@ -15,12 +15,12 @@ CREATE TABLE IF NOT EXISTS jobs (
   created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS idx_jobs_poll 
-  ON jobs (queue, priority ASC, scheduled_at ASC) 
+CREATE INDEX IF NOT EXISTS idx_jobs_poll
+  ON jobs (queue, priority ASC, scheduled_at ASC)
   WHERE status = 'PENDING';
 
-CREATE INDEX IF NOT EXISTS idx_jobs_expired_locks 
-  ON jobs (locked_until) 
+CREATE INDEX IF NOT EXISTS idx_jobs_expired_locks
+  ON jobs (locked_until)
   WHERE status = 'RUNNING';
 
 CREATE TABLE IF NOT EXISTS job_events (
@@ -28,5 +28,15 @@ CREATE TABLE IF NOT EXISTS job_events (
   job_id       UUID NOT NULL,
   event_type   TEXT NOT NULL,
   payload      JSONB NOT NULL,
+  published    BOOLEAN NOT NULL DEFAULT FALSE,
   occurred_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE job_events ADD COLUMN IF NOT EXISTS published BOOLEAN NOT NULL DEFAULT FALSE;
+
+CREATE INDEX IF NOT EXISTS idx_job_events_unpublished
+  ON job_events (published, id)
+  WHERE published = FALSE;
+
+CREATE INDEX IF NOT EXISTS idx_job_events_job_id
+  ON job_events (job_id, occurred_at ASC);

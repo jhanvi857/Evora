@@ -19,7 +19,7 @@ export const DOC_NAVIGATION: NavCategory[] = [
     items: [
       { title: "Lock-Free SKIP LOCKED Mechanics", slug: "lock-mechanics" },
       { title: "Transactional Outbox & Zero Dual-Write", slug: "transactional-outbox" },
-      { title: "Event Sourcing & Append-Only Store", slug: "event-sourcing" },
+      { title: "Worker Fencing & API Security", slug: "worker-fencing" },
       { title: "CQRS & MongoDB Read Model", slug: "cqrs-telemetry" },
     ],
   },
@@ -29,7 +29,6 @@ export const DOC_NAVIGATION: NavCategory[] = [
       { title: "In-Transaction SQL Colocation", slug: "sql-colocation" },
       { title: "Spring Boot & Managed Worker Beans", slug: "spring-boot" },
       { title: "Polyglot REST (Python / Go / Node)", slug: "polyglot-rest" },
-      { title: "Choreographed Sagas & Rollbacks", slug: "choreographed-sagas" },
     ],
   },
   {
@@ -74,7 +73,7 @@ export const DOC_CONTENT: Record<string, DocSection> = {
     content: `
 # Lock-Free SKIP LOCKED Mechanics
 
-Traditional database queue designs suffer from severe lock contention when multiple worker threads poll the same table simultaneously. Evora leverages PostgreSQL native \`FOR UPDATE SKIP LOCKED\` to achieve 15,000+ claims/sec with **zero thread blocking and sub-2ms claim latencies**.
+Traditional database queue designs suffer from severe lock contention when multiple worker threads poll the same table simultaneously. Evora leverages PostgreSQL native \`FOR UPDATE SKIP LOCKED\` so concurrent workers claim distinct jobs without blocking each other.
 
 ## The Single-Queue Lock Bottleneck
 
@@ -164,94 +163,70 @@ BEGIN;
 INSERT INTO orders (id, user_id, amount, status) 
 VALUES ('ord_9912', 'usr_42', 299.99, 'CREATED');
 
--- 2. Enqueue background processing job in the exact same commit
-INSERT INTO transactional_outbox (id, aggregate_id, event_type, payload, published)
+-- 2. Append outbox event in the exact same commit
+INSERT INTO job_events (job_id, event_type, payload, published)
 VALUES (
-  gen_random_uuid(), 
-  'ord_9912', 
-  'OrderCreatedEvent', 
-  '{"amount": 299.99, "action": "CHARGE_CARD"}'::jsonb, 
-  false
+  gen_random_uuid(),
+  'JOB_SUBMITTED',
+  '{"queue": "critical", "priority": 1}'::jsonb,
+  FALSE
 );
 
 COMMIT;
 \`\`\`
 
-If the database commits, both the business row and the job exist. If the database rolls back, neither exists. **Dual-write bugs are mathematically impossible.**
+If the database commits, both the job and the event row exist. If the database rolls back, neither exists. **Dual-write bugs are eliminated.**
 
 ## OutboxRelay Polling Engine
 
-The Java \`OutboxRelay\` daemon thread scans the outbox table continuously:
+The Java \`OutboxRelay\` daemon thread polls unpublished rows with \`FOR UPDATE SKIP LOCKED\`:
 
 \`\`\`sql
 SELECT id, event_type, payload
-FROM transactional_outbox
-WHERE published = false
-ORDER BY created_at ASC, id ASC
-LIMIT 100;
+FROM job_events
+WHERE published = FALSE
+ORDER BY id ASC
+LIMIT 100
+FOR UPDATE SKIP LOCKED;
 \`\`\`
 
-Each event is projected to MongoDB read models and dispatched to workers, followed by an atomic \`UPDATE transactional_outbox SET published = true WHERE id = ?\`.
+Each event is projected to MongoDB via \`JobProjector\` (deduplicated by \`job_events.id\` in \`processed_outbox_events\`), followed by \`UPDATE job_events SET published = TRUE WHERE id = ?\` in the same relay transaction.
 `,
   },
 
-  "event-sourcing": {
-    id: "event-sourcing",
-    title: "Event Sourcing & Append-Only Store",
+  "worker-fencing": {
+    id: "worker-fencing",
+    title: "Worker Fencing & API Security",
     category: "1. Architecture & Topology",
-    slug: "event-sourcing",
-    description: "Immutable domain event logs, optimistic concurrency versioning, and state reconstruction.",
+    slug: "worker-fencing",
+    description: "Fencing stale workers with worker_id + RUNNING checks, API/admin key auth, and per-IP rate limiting.",
     toc: [
-      { id: "event-store-schema", text: "Append-Only Event Store Schema", level: 2 },
-      { id: "optimistic-concurrency", text: "Optimistic Concurrency Control", level: 2 },
-      { id: "snapshots-and-replay", text: "Snapshots & State Rehydration", level: 2 },
+      { id: "stale-worker-fencing", text: "Stale-Worker Fencing", level: 2 },
+      { id: "api-and-admin-auth", text: "API & Admin Key Authentication", level: 2 },
+      { id: "rate-limiting-and-bounds", text: "Rate Limiting & Payload Bounds", level: 2 },
     ],
     content: `
-# Event Sourcing & Append-Only Store
+# Worker Fencing & API Security
 
-Evora records all state transitions as an immutable, append-only stream of domain events. State is never overwritten in place — every lifecycle modification is audited for forensic replay.
+Distributed queues face split-brain hazards when a worker stalls (e.g., long GC pause), loses its lease, and later attempts to complete or fail a job that another worker has already claimed.
 
-## Append-Only Event Store Schema
+## Stale-Worker Fencing
 
-Evora's \`PostgresEventStore\` engine records state in the \`events\` table:
-
-\`\`\`sql
-CREATE TABLE events (
-    id UUID PRIMARY KEY,
-    aggregate_id VARCHAR(128) NOT NULL,
-    event_type VARCHAR(128) NOT NULL,
-    payload JSONB NOT NULL,
-    version INTEGER NOT NULL,
-    idempotency_key VARCHAR(256),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CONSTRAINT uq_events_aggregate_version UNIQUE (aggregate_id, version)
-);
-\`\`\`
-
-## Optimistic Concurrency Control
-
-When an aggregate (such as \`JobAggregate\`) appends new events, it asserts the expected aggregate version. 
-
-If two concurrent workers attempt to mutate the same aggregate simultaneously:
-1. The first worker inserts event at \`version = 4\`.
-2. The second worker also attempts to insert at \`version = 4\`.
-3. PostgreSQL enforces the unique constraint \`uq_events_aggregate_version\`, throwing an \`OptimisticConcurrencyException\`.
-4. The second worker cleanly retries with rehydrated state.
-
-## Snapshots & State Rehydration
-
-To prevent loading thousands of events on long-lived aggregates, Evora periodically creates snapshots in the \`snapshots\` table:
+Every state transition in \`PostgresJobStore\` (\`extendLock\`, \`completeJob\`, \`failJob\`) enforces:
 
 \`\`\`sql
-CREATE TABLE snapshots (
-    aggregate_id VARCHAR(128) PRIMARY KEY,
-    version INTEGER NOT NULL,
-    payload JSONB NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
+WHERE id = ? AND worker_id = ? AND status = 'RUNNING'
 \`\`\`
 
-When rehydrating an aggregate, Evora loads the latest snapshot and replays only subsequent events recorded after the snapshot version.
+If the lease expired and \`VisibilityTimeoutSweeper\` requeued the job to another worker, the stale worker's \`/complete\`, \`/fail\`, or \`/heartbeat\` updates 0 rows and is rejected with \`JOB_EVICTED\`. Meanwhile, \`EvoraWorker\` interrupts its handler thread when a heartbeat fails and discards the result.
+
+## API & Admin Key Authentication
+
+\`HttpOrderServer\` supports constant-time \`X-API-Key\` and \`Authorization: Bearer <token>\` verification configured via \`EVORA_API_KEY\` and \`EVORA_ADMIN_KEY\`. Destructive endpoints (\`/admin/reset\`, \`/jobs/dlq/purge\`) require admin credentials and fail closed (\`403 Forbidden\`) unless \`EVORA_ADMIN_KEY\` is provided or \`EVORA_ALLOW_INSECURE_ADMIN=true\` is explicitly set for local dev.
+
+## Rate Limiting & Payload Bounds
+
+Requests are protected by a per-IP token-bucket rate limiter (\`429 Too Many Requests\`), strict UUID path validation (\`400 Bad Request\`), and a 512 KB UTF-8 payload size limit.
 `,
   },
 
@@ -279,37 +254,24 @@ Evora strictly segregates operational commands from analytical queries:
 
 ## MongoDB Projection Pipeline
 
-When domain events are published to the event bus, the \`JobProjector\` updates MongoDB collections asynchronously:
+\`OutboxRelay\` reads unpublished \`job_events\` rows and invokes \`JobProjector.projectEvent(eventId, eventType, payload)\`, which deduplicates by \`eventId\` in \`processed_outbox_events\` before incrementing \`queue_stats\`:
 
 \`\`\`java
-public class JobProjector implements DomainEventSubscriber {
-    @Override
-    public void onEvent(DomainEvent event) {
-        if (event instanceof JobSubmittedEvent e) {
-            queueStats.updateOne(
-                Filters.eq("queue", e.job().getQueue()),
-                Updates.combine(
-                    Updates.inc("pending_count", 1),
-                    Updates.set("updated_at", Instant.now().toString())),
-                new UpdateOptions().upsert(true)
-            );
-        } else if (event instanceof JobCompletedEvent e) {
-            queueStats.updateOne(
-                Filters.eq("queue", e.queue()),
-                Updates.combine(
-                    Updates.inc("completed_last_1h", 1),
-                    Updates.inc("pending_count", -1),
-                    Updates.set("updated_at", Instant.now().toString())),
-                new UpdateOptions().upsert(true)
-            );
-        }
-    }
+UpdateResult dedup = processedOutboxEvents.updateOne(
+    Filters.eq("_id", eventId),
+    Updates.combine(
+        Updates.setOnInsert("_id", eventId),
+        Updates.setOnInsert("event_type", eventType),
+        Updates.setOnInsert("processed_at", now)),
+    new UpdateOptions().upsert(true));
+if (dedup.getUpsertedId() == null) {
+    return; // Already applied (at-least-once redelivery)
 }
 \`\`\`
 
 ## Zero Contention Analytical Dashboards
 
-Because the Operations Console reads metrics exclusively from MongoDB \`queue_stats\` and \`worker_health\` collections, operators can refresh dashboards every 500ms without placing a single read lock on the PostgreSQL transactional queue.
+Because the Operations Console reads metrics exclusively from MongoDB \`queue_stats\`, operators can refresh dashboards without placing read locks on the PostgreSQL \`jobs\` table.
 `,
   },
 
@@ -337,9 +299,9 @@ With traditional queue architectures, your application connects to PostgreSQL fo
 │ ┌──────────────────────┐    ┌────────────────────────┐ │
 │ │  Business Tables     │    │  Evora Queue Engine    │ │
 │ │  - users             │    │  - jobs                │ │
-│ │  - orders            │    │  - events              │ │
-│ │  - payments          │    │  - transactional_outbox│ │
-│ └──────────────────────┘    └────────────────────────┘ │
+│ │  - orders            │    │  - job_events          │ │
+│ │  - payments          │    │    (transactional      │ │
+│ └──────────────────────┘    │     outbox)            │ │
 └────────────────────────────────────────────────────────┘
 \`\`\`
 
@@ -557,46 +519,6 @@ func main() {
 `,
   },
 
-  "choreographed-sagas": {
-    id: "choreographed-sagas",
-    title: "Choreographed Sagas & Rollbacks",
-    category: "2. Integration Patterns",
-    slug: "choreographed-sagas",
-    description: "Coordinating multi-service workflows with automated reverse compensating events.",
-    toc: [
-      { id: "saga-architecture", text: "Choreography vs Orchestration", level: 2 },
-      { id: "evora-saga-workflow", text: "Three-Stage Workflow (Validation -> Execution -> Notification)", level: 2 },
-      { id: "compensation-events", text: "Automated Compensation Rollbacks", level: 2 },
-    ],
-    content: `
-# Choreographed Sagas & Rollbacks
-
-When a background job spans multiple independent microservices, a failure in a downstream step requires **compensating actions** to undo earlier mutations.
-
-## Three-Stage Workflow
-
-Evora's \`JobExecutionSaga\` coordinator executes a 3-step pipeline:
-
-\`\`\`
-[JobSubmitted] ──> [1. ValidationService]
-                         │ (Success)
-                         ▼
-                   [2. ExecutionService]
-                         │ (Success)
-                         ▼
-                   [3. NotificationService] ──> [JobCompleted]
-\`\`\`
-
-## Automated Compensation Rollbacks
-
-If step 3 (Notification) fails:
-1. Saga catches failure and records \`NotificationFailedEvent\`.
-2. Saga triggers compensation on Execution: \`executionService.rollback()\`, appending \`ExecutionRolledBackEvent\`.
-3. Saga triggers compensation on Validation: \`validationService.releaseResources()\`, appending \`ValidationResourcesReleasedEvent\`.
-4. The system is returned to a clean, consistent state with a complete audit record.
-`,
-  },
-
   "sweeper-leases": {
     id: "sweeper-leases",
     title: "Lease Concurrency & Sweepers",
@@ -625,16 +547,20 @@ WHERE id = ? AND worker_id = ? AND status = 'RUNNING';
 
 ## VisibilityTimeoutSweeper Algorithm
 
-The \`VisibilityTimeoutSweeper\` daemon runs every 10 seconds:
+The \`VisibilityTimeoutSweeper\` daemon runs every 10 seconds and calls \`PostgresJobStore.sweepExpiredLocks\` inside a single transaction:
 
 \`\`\`sql
-SELECT * FROM jobs
+SELECT id, queue, attempt_count, max_attempts
+FROM jobs
 WHERE status = 'RUNNING'
-  AND locked_until < NOW();
+  AND locked_until < NOW()
+FOR UPDATE SKIP LOCKED
+LIMIT 100;
 \`\`\`
 
-* **If attempt_count < max_attempts**: The sweeper resets \`status = 'PENDING'\` and clears \`worker_id\`, allowing another healthy worker to claim the job immediately.
-* **If attempt_count >= max_attempts**: The sweeper escalates \`status = 'DLQ'\` and triggers an alarm for human operator review.
+* **If \`attempt_count < max_attempts\`**: Updates \`status = 'PENDING'\`, clears \`worker_id\` and \`locked_until\`, and appends \`JOB_REQUEUED\` to \`job_events\` in the same transaction.
+* **If \`attempt_count >= max_attempts\`**: Escalates \`status = 'DLQ'\` and appends \`JOB_MOVED_TO_DLQ\` to \`job_events\`.
+* **Handler Eviction**: If \`EvoraWorker\`'s 15-second heartbeat fails, it interrupts its execution thread and discards any late result.
 `,
   },
 
@@ -694,12 +620,12 @@ When a worker JVM experiences a \`kill -9\`:
 3. Within 10 to 30 seconds, \`VisibilityTimeoutSweeper\` reclaims the job tuple and marks it \`PENDING\`.
 4. Surrounding workers pick up the task with zero operator intervention.
 
-## 10,000-Duplicate Idempotency Storm
+## Duplicate Idempotency Protection
 
-If an upstream payment gateway replays 10,000 identical charge requests simultaneously:
-1. PostgreSQL unique index on \`idempotency_key\` accepts exactly 1 write.
-2. All 9,999 subsequent submissions hit the unique index constraint and return HTTP 200 with the existing record (\`already_exists: true\`).
-3. Card is charged **exactly once**.
+If an upstream service retries the same \`POST /jobs\` request concurrently:
+1. \`INSERT INTO jobs ... ON CONFLICT (idempotency_key) DO NOTHING RETURNING *\` inserts at most 1 row.
+2. Concurrent duplicates fall back to \`SELECT * FROM jobs WHERE idempotency_key = ?\` and return HTTP 200 with \`already_exists: true\`.
+3. Note that job *execution* is **at-least-once** (if a worker crashes mid-task after running an external side effect, the sweeper retries it), so downstream handlers should use \`job.getId()\` or \`idempotencyKey\` for end-to-end idempotency.
 `,
   },
 
@@ -708,7 +634,7 @@ If an upstream payment gateway replays 10,000 identical charge requests simultan
     title: "PostgreSQL Indexing & Autovacuum",
     category: "4. Operations Runbook",
     slug: "postgres-tuning",
-    description: "Index definitions, autovacuum parameters, and table maintenance for 20,000+ jobs/sec.",
+    description: "Index definitions, autovacuum parameters, and table maintenance for queue workloads.",
     toc: [
       { id: "index-architecture", text: "Required Index Architecture", level: 2 },
       { id: "autovacuum-tuning", text: "Autovacuum Tuning for Queue Tables", level: 2 },
@@ -858,8 +784,10 @@ The \`com.evora.client\` library is a zero-dependency, thread-safe SDK built on 
 | Method | Description | Return Type |
 | :--- | :--- | :--- |
 | \`create(String baseUrl)\` | Factory method to instantiate client. | \`EvoraClient\` |
+| \`create(String baseUrl, String apiKey)\` | Factory method with \`X-API-Key\` authentication. | \`EvoraClient\` |
 | \`enqueue(JobRequest req)\` | Submits job with idempotency deduplication. | \`Job\` |
 | \`pollNextJob(String workerId)\` | Claims next highest priority pending job. | \`Optional<Job>\` |
+| \`pollNextJob(String workerId, String queue)\` | Claims next pending job from a specific queue. | \`Optional<Job>\` |
 | \`heartbeat(String id, String workerId)\` | Extends worker lease by 30 seconds. | \`boolean\` |
 | \`complete(String id, String workerId)\` | Marks job as \`COMPLETED\`. | \`boolean\` |
 | \`fail(String id, String workerId, String error)\` | Records error and triggers retry or DLQ. | \`boolean\` |
@@ -901,10 +829,10 @@ worker.start();
     content: `
 # REST API v1 Specification
 
-All endpoints accept and return \`application/json\` and support CORS headers.
+All endpoints accept and return \`application/json\`. When \`EVORA_API_KEY\` is configured, requests must include \`X-API-Key\` or \`Authorization: Bearer <token>\`.
 
 ## POST /api/v1/jobs
-Submits a workload into the queue fabric.
+Submits a workload into the queue (512 KB UTF-8 payload limit).
 
 **Request Body**:
 \`\`\`json
@@ -916,7 +844,7 @@ Submits a workload into the queue fabric.
 }
 \`\`\`
 
-**Response (201 Created)**:
+**Response (201 Created / 200 OK if \`already_exists\`)**:
 \`\`\`json
 {
   "id": "c1f7a2b0-84a1-4a11-b0e2-7494f1c65b12",
@@ -929,45 +857,50 @@ Submits a workload into the queue fabric.
 }
 \`\`\`
 
-## GET /api/v1/jobs/poll?worker_id=worker-01
-Claims the next highest priority pending job.
+## GET /api/v1/jobs/poll?worker_id=worker-01&queue=critical
+Claims the next pending job from \`queue\` (or polls \`critical -> high -> default -> bulk\` if \`queue\` is omitted).
 
 **Response (200 OK)**: Returns the claimed \`Job\` object.
 **Response (404 Not Found)**: Returned when no pending jobs match.
 
 ## POST /api/v1/jobs/:id/complete
-Marks a job successfully finished.
+Marks a \`RUNNING\` job finished when \`worker_id\` matches the active leaseholder. Returns \`400\` with \`{"error": "JOB_EVICTED"}\` if the lease expired or was claimed by another worker.
+
+## POST /api/v1/jobs/:id/fail
+Records an error for a \`RUNNING\` job held by \`worker_id\`. Schedules a retry with backoff or moves the job to \`DLQ\` once \`attempt_count >= max_attempts\`.
+
+## GET /api/v1/queues/stats
+Returns projected queue counters from MongoDB \`queue_stats\`.
 `,
   },
 
   "event-catalog": {
     id: "event-catalog",
-    title: "Domain Event Schema Catalog",
+    title: "Outbox Event Schema Catalog",
     category: "5. API & SDK Reference",
     slug: "event-catalog",
-    description: "Catalog of all immutable domain events published across the Evora fabric.",
+    description: "Catalog of all job lifecycle events persisted in job_events and projected by OutboxRelay.",
     toc: [
       { id: "job-lifecycle-events", text: "Job Lifecycle Events", level: 2 },
-      { id: "saga-compensation-events", text: "Saga & Compensation Events", level: 2 },
+      { id: "dlq-and-recovery-events", text: "DLQ & Recovery Events", level: 2 },
     ],
     content: `
-# Domain Event Schema Catalog
+# Outbox Event Schema Catalog
 
-Evora emits domain events to the event bus and transactional outbox.
+Evora appends every state transition to \`job_events\` in the same PostgreSQL transaction as the \`jobs\` mutation, and \`OutboxRelay\` projects them to MongoDB \`queue_stats\`.
 
 ## Job Lifecycle Events
 
-* \`JobSubmittedEvent\`: Emitted when a new workload is enqueued.
-* \`JobCompletedEvent\`: Emitted when a worker finishes execution.
-* \`JobFailedEvent\`: Emitted when an attempt fails or lease expires.
+* \`JOB_SUBMITTED\`: Appended when a new job is inserted into \`jobs\`.
+* \`JOB_COMPLETED\`: Appended when the active leaseholder marks a job \`COMPLETED\`.
+* \`JOB_RETRIED\`: Appended when a worker reports failure and \`attempt_count < max_attempts\`.
+* \`JOB_CANCELLED\`: Appended when a \`PENDING\` or \`RUNNING\` job is cancelled.
 
-## Saga & Compensation Events
+## DLQ & Recovery Events
 
-* \`ValidationPassedEvent\` / \`ValidationFailedEvent\`
-* \`ExecutionSuccessEvent\` / \`ExecutionFailedEvent\`
-* \`ValidationResourcesReleasedEvent\` (Compensating action)
-* \`ExecutionRolledBackEvent\` (Compensating action)
-* \`NotificationSentEvent\` / \`NotificationFailedEvent\`
+* \`JOB_REQUEUED\`: Appended by \`VisibilityTimeoutSweeper\` when an expired lease is returned to \`PENDING\`.
+* \`JOB_MOVED_TO_DLQ\`: Appended when \`attempt_count >= max_attempts\` on failure or lease expiration.
+* \`JOB_DLQ_RETRIED\`: Appended when a \`DLQ\` job is manually replayed back to \`PENDING\`.
 `,
   },
 };

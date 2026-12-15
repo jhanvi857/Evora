@@ -1,13 +1,11 @@
 package com.evora.handler;
 
+import com.evora.bus.EventBus;
 import com.evora.command.SubmitJobCommand;
 import com.evora.domain.Job;
 import com.evora.domain.JobSubmitResult;
 import com.evora.domain.events.JobSubmittedEvent;
 import com.evora.store.PostgresJobStore;
-import com.evora.bus.EventBus;
-
-import java.util.Optional;
 
 public class SubmitJobCommandHandler {
     private final PostgresJobStore jobStore;
@@ -19,14 +17,11 @@ public class SubmitJobCommandHandler {
     }
 
     public JobSubmitResult handle(SubmitJobCommand cmd) {
-        Optional<Job> existing = jobStore.findByIdempotencyKey(cmd.idempotencyKey());
-        if (existing.isPresent()) {
-            return JobSubmitResult.alreadyExists(existing.get());
-        }
         Job job = new Job(cmd);
-        jobStore.insertJob(job);
-        eventBus.publish(new JobSubmittedEvent(job));
-        jobStore.appendJobEvent(job.getId(), "JOB_SUBMITTED", job);
-        return JobSubmitResult.created(job);
+        JobSubmitResult result = jobStore.insertJobIdempotent(job);
+        if (!result.isAlreadyExists() && eventBus != null) {
+            eventBus.publish(new JobSubmittedEvent(result.getJob()));
+        }
+        return result;
     }
 }
