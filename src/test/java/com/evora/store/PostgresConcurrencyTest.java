@@ -125,13 +125,14 @@ public class PostgresConcurrencyTest {
             port = socket.getLocalPort();
         }
 
+        String apiKey = "test-concurrency-key";
         HttpServer server = new HttpServer(
                 port,
                 new SubmitJobCommandHandler(jobStore),
                 new PriorityWorkerDispatcher(jobStore),
                 jobStore,
                 new JobLifecycleManager(jobStore),
-                ServerSecurityConfig.insecureDevDefaults()
+                new ServerSecurityConfig(apiKey, apiKey, false, "http://localhost:" + port, 500)
         );
         Thread serverThread = new Thread(server::start, "tc-http-server");
         serverThread.setDaemon(true);
@@ -141,7 +142,7 @@ public class PostgresConcurrencyTest {
         waitForHealth(rawHttp, port);
 
         try {
-            EvoraClient client = EvoraClient.create("http://localhost:" + port);
+            EvoraClient client = EvoraClient.create("http://localhost:" + port, apiKey);
             Job created = client.enqueue(JobRequest.builder()
                     .queue("critical")
                     .priority(1)
@@ -172,6 +173,7 @@ public class PostgresConcurrencyTest {
                     HttpRequest.newBuilder()
                             .uri(URI.create("http://localhost:" + port + "/jobs/" + created.getId() + "/complete"))
                             .header("Content-Type", "application/json")
+                            .header("X-API-Key", apiKey)
                             .POST(HttpRequest.BodyPublishers.ofString("{\"worker_id\":\"worker-1\",\"lease_version\":1}"))
                             .build(),
                     HttpResponse.BodyHandlers.ofString());
@@ -182,6 +184,7 @@ public class PostgresConcurrencyTest {
                     HttpRequest.newBuilder()
                             .uri(URI.create("http://localhost:" + port + "/jobs/" + created.getId() + "/fail"))
                             .header("Content-Type", "application/json")
+                            .header("X-API-Key", apiKey)
                             .POST(HttpRequest.BodyPublishers.ofString("{\"worker_id\":\"worker-1\",\"lease_version\":1,\"error\":\"late\"}"))
                             .build(),
                     HttpResponse.BodyHandlers.ofString());

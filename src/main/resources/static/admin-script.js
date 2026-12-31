@@ -7,6 +7,31 @@ document.addEventListener("DOMContentLoaded", () => {
         purgeBtn: document.getElementById("dlq-purge")
     };
 
+    let authPromptDismissed = false;
+    let authPromptPromise = null;
+
+    function promptForApiKeyOnce() {
+        if (authPromptDismissed) {
+            return Promise.resolve(null);
+        }
+        if (authPromptPromise) {
+            return authPromptPromise;
+        }
+        authPromptPromise = Promise.resolve().then(() => {
+            const prompted = window.prompt("API / Admin key required. Enter key (Cancel to dismiss):");
+            if (prompted && prompted.trim()) {
+                const key = prompted.trim();
+                localStorage.setItem("evora_api_key", key);
+                return key;
+            }
+            authPromptDismissed = true;
+            return null;
+        }).finally(() => {
+            authPromptPromise = null;
+        });
+        return authPromptPromise;
+    }
+
     async function apiFetch(url, options = {}) {
         const headers = new Headers(options.headers || {});
         const storedKey = localStorage.getItem("evora_api_key");
@@ -14,19 +39,22 @@ document.addEventListener("DOMContentLoaded", () => {
             headers.set("X-API-Key", storedKey);
         }
         let res = await fetch(url, { ...options, headers });
-        if (res.status === 401 || res.status === 403) {
-            const prompted = window.prompt("API / Admin key required. Enter key:");
-            if (prompted && prompted.trim()) {
-                const key = prompted.trim();
-                localStorage.setItem("evora_api_key", key);
+        if ((res.status === 401 || res.status === 403) && !authPromptDismissed) {
+            const key = await promptForApiKeyOnce();
+            if (key) {
                 headers.set("X-API-Key", key);
                 res = await fetch(url, { ...options, headers });
+                if (res.status === 401 || res.status === 403) {
+                    localStorage.removeItem("evora_api_key");
+                    authPromptDismissed = true;
+                }
             }
         }
         return res;
     }
 
     elements.refreshBtn.addEventListener("click", async () => {
+        authPromptDismissed = false;
         await Promise.all([loadStats(), loadDLQ()]);
     });
 
