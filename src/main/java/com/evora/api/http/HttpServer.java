@@ -13,30 +13,30 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
-import com.mongodb.client.MongoClient;
-import com.mongodb.client.MongoCollection;
 import io.github.jhanvi857.nioflow.NioFlowApp;
-import io.github.jhanvi857.nioflow.plugin.StaticFilesPlugin;
+import io.github.jhanvi857.nioflow.protocol.HttpResponse;
+import io.github.jhanvi857.nioflow.protocol.HttpStatus;
 import io.github.jhanvi857.nioflow.routing.HttpContext;
-import org.bson.Document;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
-import java.util.ArrayList;
-import java.util.List;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
-public class HttpOrderServer {
-    private static final Logger log = LoggerFactory.getLogger(HttpOrderServer.class);
+public class HttpServer {
+    private static final Logger log = LoggerFactory.getLogger(HttpServer.class);
     private static final int MAX_PAYLOAD_BYTES = 512 * 1024;
+    private static final int MAX_RATE_BUCKETS = 10_000;
     private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {};
 
     private final int port;
@@ -45,40 +45,37 @@ public class HttpOrderServer {
     private final PriorityWorkerDispatcher dispatcher;
     private final PostgresJobStore jobStore;
     private final JobLifecycleManager lifecycleManager;
-    private final MongoCollection<Document> queueStatsCollection;
-    private final MongoCollection<Document> processedOutboxCollection;
     private final ServerSecurityConfig securityConfig;
-    private final ConcurrentHashMap<String, TokenBucket> rateBuckets = new ConcurrentHashMap<>();
+    private final Map<String, TokenBucket> rateBuckets = Collections.synchronizedMap(
+            new LinkedHashMap<>(256, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, TokenBucket> eldest) {
+                    return size() > MAX_RATE_BUCKETS;
+                }
+            });
     private volatile NioFlowApp app;
 
-    public HttpOrderServer(
+    public HttpServer(
             int port,
             SubmitJobCommandHandler submitHandler,
             PriorityWorkerDispatcher dispatcher,
             PostgresJobStore jobStore,
-            JobLifecycleManager lifecycleManager,
-            MongoClient mongoClient) {
-        this(port, submitHandler, dispatcher, jobStore, lifecycleManager, mongoClient, "evora",
-                ServerSecurityConfig.insecureDevDefaults());
+            JobLifecycleManager lifecycleManager) {
+        this(port, submitHandler, dispatcher, jobStore, lifecycleManager, ServerSecurityConfig.insecureDevDefaults());
     }
 
-    public HttpOrderServer(
+    public HttpServer(
             int port,
             SubmitJobCommandHandler submitHandler,
             PriorityWorkerDispatcher dispatcher,
             PostgresJobStore jobStore,
             JobLifecycleManager lifecycleManager,
-            MongoClient mongoClient,
-            String mongoDatabase,
             ServerSecurityConfig securityConfig) {
         this.port = port;
         this.submitHandler = submitHandler;
         this.dispatcher = dispatcher;
         this.jobStore = jobStore;
         this.lifecycleManager = lifecycleManager;
-        String dbName = (mongoDatabase != null && !mongoDatabase.isBlank()) ? mongoDatabase : "evora";
-        this.queueStatsCollection = mongoClient != null ? mongoClient.getDatabase(dbName).getCollection("queue_stats") : null;
-        this.processedOutboxCollection = mongoClient != null ? mongoClient.getDatabase(dbName).getCollection("processed_outbox_events") : null;
         this.securityConfig = securityConfig != null ? securityConfig : ServerSecurityConfig.insecureDevDefaults();
         this.objectMapper = new ObjectMapper()
                 .registerModule(new JavaTimeModule())
@@ -92,7 +89,7 @@ public class HttpOrderServer {
         flowApp.use((ctx, next) -> {
             applySecurityHeaders(ctx);
             if ("OPTIONS".equalsIgnoreCase(ctx.method())) {
-                ctx.status(200).send("");
+                ctx.status(204).send("");
                 return;
             }
             if (!checkRateLimit(ctx)) {
@@ -159,7 +156,13 @@ public class HttpOrderServer {
         flowApp.get("/jobs/:id", this::handleGetJob);
         flowApp.get("/api/v1/jobs/:id", this::handleGetJob);
 
-        flowApp.register(new StaticFilesPlugin("src/main/resources/static"));
+        // Classpath static UI assets (works inside or outside repo directory)
+        flowApp.get("/", ctx -> serveStaticAsset(ctx, "index.html"));
+        flowApp.get("/index.html", ctx -> serveStaticAsset(ctx, "index.html"));
+        flowApp.get("/admin.html", ctx -> serveStaticAsset(ctx, "admin.html"));
+        flowApp.get("/script.js", ctx -> serveStaticAsset(ctx, "script.js"));
+        flowApp.get("/admin-script.js", ctx -> serveStaticAsset(ctx, "admin-script.js"));
+        flowApp.get("/style.css", ctx -> serveStaticAsset(ctx, "style.css"));
 
         log.info("[NioFlow] Evora Job Queue Control Plane listening on port {}", port);
         flowApp.listen(port);
@@ -170,6 +173,40 @@ public class HttpOrderServer {
         if (current != null) {
             current.drainAndStop(5, TimeUnit.SECONDS);
         }
+    }
+
+    private void serveStaticAsset(HttpContext ctx, String assetName) {
+        if (assetName.contains("..") || assetName.contains("/") || assetName.contains("\\")) {
+            ctx.status(400).json(Map.of("error", "INVALID_ASSET"));
+            return;
+        }
+        String resourcePath = "static/" + assetName;
+        try (InputStream is = HttpServer.class.getClassLoader().getResourceAsStream(resourcePath)) {
+            if (is == null) {
+                ctx.status(404).json(Map.of("error", "NOT_FOUND"));
+                return;
+            }
+            byte[] bytes = is.readAllBytes();
+            HttpResponse response = new HttpResponse(HttpStatus.OK, bytes);
+            response.setContentType(contentTypeFor(assetName));
+            ctx.setResponse(response);
+        } catch (IOException e) {
+            log.error("Failed to read static asset {}", resourcePath, e);
+            ctx.status(500).json(Map.of("error", "INTERNAL_ERROR"));
+        }
+    }
+
+    private static String contentTypeFor(String assetName) {
+        if (assetName.endsWith(".html")) {
+            return "text/html; charset=utf-8";
+        }
+        if (assetName.endsWith(".js")) {
+            return "application/javascript; charset=utf-8";
+        }
+        if (assetName.endsWith(".css")) {
+            return "text/css; charset=utf-8";
+        }
+        return "application/octet-stream";
     }
 
     private void handleHealth(HttpContext ctx) {
@@ -270,13 +307,7 @@ public class HttpOrderServer {
     private void handleAdminReset(HttpContext ctx) {
         try {
             jobStore.truncateAllData();
-            if (queueStatsCollection != null) {
-                queueStatsCollection.deleteMany(new Document());
-            }
-            if (processedOutboxCollection != null) {
-                processedOutboxCollection.deleteMany(new Document());
-            }
-            ctx.status(200).json(Map.of("status", "reset_successful", "message", "All database tables and telemetry stats purged."));
+            ctx.status(200).json(Map.of("status", "reset_successful", "message", "All database tables purged."));
         } catch (Exception e) {
             log.error("Admin reset failed", e);
             ctx.status(500).json(Map.of("error", "INTERNAL_ERROR", "message", "Reset failed"));
@@ -284,13 +315,7 @@ public class HttpOrderServer {
     }
 
     private void handleQueueStats(HttpContext ctx) {
-        if (queueStatsCollection == null) {
-            ctx.json(List.of());
-            return;
-        }
-        List<Document> stats = new ArrayList<>();
-        queueStatsCollection.find().projection(new Document("_id", 0)).into(stats);
-        ctx.json(stats);
+        ctx.json(jobStore.getQueueStats());
     }
 
     private void handleHeartbeat(HttpContext ctx) {
@@ -301,9 +326,10 @@ public class HttpOrderServer {
         try {
             Map<String, Object> body = readJsonMap(ctx.bodyAsString());
             String workerId = requireNonBlankString(body.get("worker_id"), "worker_id");
-            boolean extended = jobStore.extendLock(jobId, workerId, 30);
+            long leaseVersion = requirePositiveLong(body.get("lease_version"), "lease_version");
+            boolean extended = jobStore.extendLock(jobId, workerId, leaseVersion, 30);
             if (!extended) {
-                ctx.status(400).json(Map.of("error", "JOB_EVICTED", "message", "Worker lease expired or job not running."));
+                ctx.status(400).json(Map.of("error", "JOB_EVICTED", "message", "Worker lease expired, lease fenced, or job not running."));
             } else {
                 ctx.status(200).json(Map.of("status", "ok"));
             }
@@ -320,9 +346,10 @@ public class HttpOrderServer {
         try {
             Map<String, Object> body = readJsonMap(ctx.bodyAsString());
             String workerId = requireNonBlankString(body.get("worker_id"), "worker_id");
-            boolean completed = lifecycleManager.complete(jobId, workerId);
+            long leaseVersion = requirePositiveLong(body.get("lease_version"), "lease_version");
+            boolean completed = lifecycleManager.complete(jobId, workerId, leaseVersion);
             if (!completed) {
-                ctx.status(400).json(Map.of("error", "JOB_EVICTED", "message", "Job is not running on this worker."));
+                ctx.status(400).json(Map.of("error", "JOB_EVICTED", "message", "Job is not running on this worker/lease."));
                 return;
             }
             ctx.status(200).json(Map.of("status", "completed"));
@@ -339,10 +366,11 @@ public class HttpOrderServer {
         try {
             Map<String, Object> body = readJsonMap(ctx.bodyAsString());
             String workerId = requireNonBlankString(body.get("worker_id"), "worker_id");
+            long leaseVersion = requirePositiveLong(body.get("lease_version"), "lease_version");
             String error = nonBlankOrDefault(body.get("error"), "Unknown error");
-            Optional<JobStatus> outcome = lifecycleManager.fail(jobId, workerId, error);
+            Optional<JobStatus> outcome = lifecycleManager.fail(jobId, workerId, leaseVersion, error);
             if (outcome.isEmpty()) {
-                ctx.status(400).json(Map.of("error", "JOB_EVICTED", "message", "Job is not running on this worker."));
+                ctx.status(400).json(Map.of("error", "JOB_EVICTED", "message", "Job is not running on this worker/lease."));
                 return;
             }
             ctx.status(200).json(Map.of("status", "failed", "next_status", outcome.get().name()));
@@ -449,6 +477,24 @@ public class HttpOrderServer {
         return String.valueOf(value).trim();
     }
 
+    private static long requirePositiveLong(Object value, String field) {
+        if (value instanceof Number num) {
+            long v = num.longValue();
+            if (v > 0) {
+                return v;
+            }
+        } else if (value instanceof String s && !s.isBlank()) {
+            try {
+                long v = Long.parseLong(s.trim());
+                if (v > 0) {
+                    return v;
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        throw new IllegalArgumentException(field + " must be a positive integer");
+    }
+
     private void applySecurityHeaders(HttpContext ctx) {
         if (securityConfig.corsOrigin() != null && !securityConfig.corsOrigin().isBlank()) {
             ctx.header("Access-Control-Allow-Origin", securityConfig.corsOrigin());
@@ -540,16 +586,12 @@ public class HttpOrderServer {
         if (limit <= 0) {
             return true;
         }
-        String clientKey = ctx.header("X-Forwarded-For");
-        if (clientKey == null || clientKey.isBlank()) {
-            clientKey = "local";
-        } else {
-            int comma = clientKey.indexOf(',');
-            if (comma > 0) {
-                clientKey = clientKey.substring(0, comma).trim();
-            }
+        String token = extractToken(ctx);
+        String clientKey = (token != null && !token.isBlank()) ? "key:" + token : "anonymous";
+        TokenBucket bucket;
+        synchronized (rateBuckets) {
+            bucket = rateBuckets.computeIfAbsent(clientKey, k -> new TokenBucket(limit));
         }
-        TokenBucket bucket = rateBuckets.computeIfAbsent(clientKey, k -> new TokenBucket(limit));
         return bucket.tryConsume();
     }
 

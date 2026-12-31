@@ -5,6 +5,7 @@ import com.evora.client.EvoraWorker;
 import com.evora.client.JobRequest;
 import com.evora.client.JobResult;
 import com.evora.domain.Job;
+import io.github.cdimascio.dotenv.Dotenv;
 
 import java.util.UUID;
 
@@ -18,11 +19,17 @@ public class EvoraWorkerDemo {
         System.out.println("   Evora Distributed Job Queue - SDK Demo        ");
         System.out.println("=================================================");
 
-        String serverUrl = System.getenv().getOrDefault("EVORA_SERVER_URL", "http://localhost:8080");
+        Dotenv dotenv = Dotenv.configure().ignoreIfMissing().ignoreIfMalformed().load();
+        String serverUrl = env(dotenv, "EVORA_SERVER_URL", "http://localhost:8080");
+        String apiKey = env(dotenv, "EVORA_API_KEY", "");
+        if (apiKey.isBlank()) {
+            System.err.println("ERROR: EVORA_API_KEY must be set (via environment variable or .env) to run the demo.");
+            System.exit(1);
+        }
         System.out.println("Connecting SDK to Evora server at: " + serverUrl);
 
         // 1. Initialize Evora Client
-        EvoraClient client = EvoraClient.create(serverUrl);
+        EvoraClient client = EvoraClient.create(serverUrl, apiKey);
 
         // 2. Start a background worker using EvoraWorker
         EvoraWorker worker = EvoraWorker.builder()
@@ -79,5 +86,14 @@ public class EvoraWorkerDemo {
         // Clean shutdown
         worker.stop();
         System.out.println("\n[SDK Demo] Completed demo run successfully.");
+    }
+
+    private static String env(Dotenv dotenv, String key, String defaultValue) {
+        String val = System.getenv(key);
+        if (val != null && !val.isBlank()) {
+            return val.trim();
+        }
+        val = dotenv.get(key);
+        return (val != null && !val.isBlank()) ? val.trim() : defaultValue;
     }
 }

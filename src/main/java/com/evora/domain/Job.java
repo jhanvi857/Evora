@@ -13,6 +13,7 @@ public class Job {
     private JobStatus status;
     private int attemptCount;
     private int maxAttempts;
+    private long leaseVersion;
     private String workerId;
     private Instant lockedUntil;
     private Instant scheduledAt;
@@ -66,6 +67,8 @@ public class Job {
     public void setAttemptCount(int attemptCount) { this.attemptCount = attemptCount; }
     public int getMaxAttempts() { return maxAttempts; }
     public void setMaxAttempts(int maxAttempts) { this.maxAttempts = maxAttempts; }
+    public long getLeaseVersion() { return leaseVersion; }
+    public void setLeaseVersion(long leaseVersion) { this.leaseVersion = leaseVersion; }
     public String getWorkerId() { return workerId; }
     public void setWorkerId(String workerId) { this.workerId = workerId; }
     public Instant getLockedUntil() { return lockedUntil; }

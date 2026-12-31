@@ -1,8 +1,7 @@
 package com.evora.store;
 
-import com.evora.api.http.HttpOrderServer;
+import com.evora.api.http.HttpServer;
 import com.evora.api.http.ServerSecurityConfig;
-import com.evora.bus.InMemoryEventBus;
 import com.evora.client.EvoraClient;
 import com.evora.client.JobRequest;
 import com.evora.command.SubmitJobCommand;
@@ -126,15 +125,12 @@ public class PostgresConcurrencyTest {
             port = socket.getLocalPort();
         }
 
-        InMemoryEventBus bus = new InMemoryEventBus();
-        HttpOrderServer server = new HttpOrderServer(
+        HttpServer server = new HttpServer(
                 port,
-                new SubmitJobCommandHandler(jobStore, bus),
+                new SubmitJobCommandHandler(jobStore),
                 new PriorityWorkerDispatcher(jobStore),
                 jobStore,
-                new JobLifecycleManager(jobStore, bus),
-                null,
-                "evora",
+                new JobLifecycleManager(jobStore),
                 ServerSecurityConfig.insecureDevDefaults()
         );
         Thread serverThread = new Thread(server::start, "tc-http-server");
@@ -176,7 +172,7 @@ public class PostgresConcurrencyTest {
                     HttpRequest.newBuilder()
                             .uri(URI.create("http://localhost:" + port + "/jobs/" + created.getId() + "/complete"))
                             .header("Content-Type", "application/json")
-                            .POST(HttpRequest.BodyPublishers.ofString("{\"worker_id\":\"worker-1\"}"))
+                            .POST(HttpRequest.BodyPublishers.ofString("{\"worker_id\":\"worker-1\",\"lease_version\":1}"))
                             .build(),
                     HttpResponse.BodyHandlers.ofString());
             assertEquals(400, staleComplete.statusCode());
@@ -186,14 +182,14 @@ public class PostgresConcurrencyTest {
                     HttpRequest.newBuilder()
                             .uri(URI.create("http://localhost:" + port + "/jobs/" + created.getId() + "/fail"))
                             .header("Content-Type", "application/json")
-                            .POST(HttpRequest.BodyPublishers.ofString("{\"worker_id\":\"worker-1\",\"error\":\"late\"}"))
+                            .POST(HttpRequest.BodyPublishers.ofString("{\"worker_id\":\"worker-1\",\"lease_version\":1,\"error\":\"late\"}"))
                             .build(),
                     HttpResponse.BodyHandlers.ofString());
             assertEquals(400, staleFail.statusCode());
             assertTrue(staleFail.body().contains("JOB_EVICTED"));
 
             // 5. Active worker-2 completes successfully -> 200 OK
-            assertTrue(client.complete(created.getId().toString(), "worker-2"));
+            assertTrue(client.complete(created.getId().toString(), "worker-2", w2Claim.getLeaseVersion()));
             Job finalJob = jobStore.findById(created.getId()).orElseThrow();
             assertEquals(JobStatus.COMPLETED, finalJob.getStatus());
             assertEquals("worker-2", finalJob.getWorkerId());

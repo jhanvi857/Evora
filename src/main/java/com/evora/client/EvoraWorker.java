@@ -85,7 +85,8 @@ public class EvoraWorker {
 
     private void processJobWithHeartbeat(Job job) {
         String jobId = job.getId().toString();
-        log.info("[EvoraWorker] [{}] Claimed job ID {}", workerId, jobId);
+        long leaseVersion = job.getLeaseVersion();
+        log.info("[EvoraWorker] [{}] Claimed job ID {} (lease_version {})", workerId, jobId, leaseVersion);
 
         Thread executionThread = Thread.currentThread();
         AtomicBoolean leaseLost = new AtomicBoolean(false);
@@ -93,13 +94,15 @@ public class EvoraWorker {
         // Schedule periodic heartbeat every 15 seconds
         ScheduledFuture<?> heartbeatTask = heartbeatScheduler.scheduleAtFixedRate(() -> {
             try {
-                boolean extended = client.heartbeat(jobId, workerId);
-                if (!extended) {
+                EvoraClient.HeartbeatResult hb = client.heartbeat(jobId, workerId, leaseVersion);
+                if (hb == EvoraClient.HeartbeatResult.EVICTED) {
                     leaseLost.set(true);
-                    log.warn("[EvoraWorker] [{}] Lease expired for job ID {}; interrupting handler", workerId, jobId);
+                    log.warn("[EvoraWorker] [{}] Lease evicted for job ID {} (lease_version {}); interrupting handler", workerId, jobId, leaseVersion);
                     executionThread.interrupt();
+                } else if (hb == EvoraClient.HeartbeatResult.TRANSIENT_ERROR) {
+                    log.warn("[EvoraWorker] [{}] Transient heartbeat error for job ID {} (lease_version {}); keeping job alive", workerId, jobId, leaseVersion);
                 } else {
-                    log.debug("[EvoraWorker] [{}] Heartbeat renewed for job ID {}", workerId, jobId);
+                    log.debug("[EvoraWorker] [{}] Heartbeat renewed for job ID {} (lease_version {})", workerId, jobId, leaseVersion);
                 }
             } catch (Exception e) {
                 log.error("[EvoraWorker] [{}] Heartbeat failed for job ID {}: {}", workerId, jobId, e.getMessage());
@@ -111,29 +114,44 @@ public class EvoraWorker {
             heartbeatTask.cancel(false);
 
             if (leaseLost.get()) {
-                log.warn("[EvoraWorker] [{}] Discarding result for evicted job ID {}", workerId, jobId);
+                log.warn("[EvoraWorker] [{}] Discarding result for evicted job ID {} (lease_version {})", workerId, jobId, leaseVersion);
                 return;
             }
 
             if (result.isSuccess()) {
-                client.complete(jobId, workerId);
-                log.info("[EvoraWorker] [{}] Successfully completed job ID {}", workerId, jobId);
+                boolean completed = client.complete(jobId, workerId, leaseVersion);
+                if (completed) {
+                    log.info("[EvoraWorker] [{}] Successfully completed job ID {} (lease_version {})", workerId, jobId, leaseVersion);
+                } else {
+                    log.warn("[EvoraWorker] [{}] Completion rejected for job ID {} (lease_version {})", workerId, jobId, leaseVersion);
+                }
             } else {
-                client.fail(jobId, workerId, result.getError());
-                log.warn("[EvoraWorker] [{}] Failed job ID {}: {}", workerId, jobId, result.getError());
+                boolean failed = client.fail(jobId, workerId, leaseVersion, result.getError());
+                if (failed) {
+                    log.warn("[EvoraWorker] [{}] Failed job ID {} (lease_version {}): {}", workerId, jobId, leaseVersion, result.getError());
+                } else {
+                    log.warn("[EvoraWorker] [{}] Failure report rejected for job ID {} (lease_version {})", workerId, jobId, leaseVersion);
+                }
             }
         } catch (Exception e) {
             heartbeatTask.cancel(false);
             if (leaseLost.get()) {
-                Thread.interrupted(); // clear interrupt flag before continuing pollLoop
-                log.warn("[EvoraWorker] [{}] Handler aborted after lease eviction for job ID {}", workerId, jobId);
+                log.warn("[EvoraWorker] [{}] Handler aborted after lease eviction for job ID {} (lease_version {})", workerId, jobId, leaseVersion);
                 return;
             }
-            log.error("[EvoraWorker] [{}] Exception executing job ID {}: {}", workerId, jobId, e.getMessage(), e);
+            log.error("[EvoraWorker] [{}] Exception executing job ID {} (lease_version {}): {}", workerId, jobId, leaseVersion, e.getMessage(), e);
             try {
-                client.fail(jobId, workerId, e.getMessage());
+                boolean failed = client.fail(jobId, workerId, leaseVersion, e.getMessage());
+                if (!failed) {
+                    log.warn("[EvoraWorker] [{}] Failure report rejected for job ID {} (lease_version {})", workerId, jobId, leaseVersion);
+                }
             } catch (Exception ex) {
                 log.error("[EvoraWorker] [{}] Failed to report error status for job ID {}", workerId, jobId, ex);
+            }
+        } finally {
+            heartbeatTask.cancel(false);
+            if (running.get()) {
+                Thread.interrupted(); // clear eviction/handler interrupt so pollLoop does not die
             }
         }
     }

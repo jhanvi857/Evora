@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   status            TEXT NOT NULL DEFAULT 'PENDING',
   attempt_count     INT NOT NULL DEFAULT 0,
   max_attempts      INT NOT NULL DEFAULT 3,
+  lease_version     BIGINT NOT NULL DEFAULT 0,
   worker_id         TEXT,
   locked_until      TIMESTAMPTZ,
   scheduled_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -14,6 +15,8 @@ CREATE TABLE IF NOT EXISTS jobs (
   last_error        TEXT,
   created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS lease_version BIGINT NOT NULL DEFAULT 0;
 
 CREATE INDEX IF NOT EXISTS idx_jobs_poll
   ON jobs (queue, priority ASC, scheduled_at ASC)

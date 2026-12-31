@@ -24,7 +24,7 @@ public record ServerSecurityConfig(
 
     public boolean matchesApiKey(String candidate) {
         if (!hasApiKey()) {
-            return true;
+            return false;
         }
         return constantTimeEquals(apiKey, candidate);
     }

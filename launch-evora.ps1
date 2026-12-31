@@ -18,7 +18,7 @@ if (!(Get-Command $mvnPath -ErrorAction SilentlyContinue)) {
     }
 }
 
-Write-Host "--- Building Evora OMS with NioFlow ---" -ForegroundColor Cyan
+Write-Host "--- Building Evora with NioFlow ---" -ForegroundColor Cyan
 & $mvnPath clean compile
 
 if ($LASTEXITCODE -ne 0) {

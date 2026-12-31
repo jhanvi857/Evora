@@ -16,6 +16,14 @@ public class ServerSecurityConfigTest {
     }
 
     @Test
+    void apiRoutesAreBlockedByDefaultWhenApiKeyIsUnset() {
+        ServerSecurityConfig config = new ServerSecurityConfig(null, null, false, "http://localhost:8080", 100);
+        assertFalse(config.hasApiKey());
+        assertFalse(config.matchesApiKey(null));
+        assertFalse(config.matchesApiKey("anything"));
+    }
+
+    @Test
     void adminRoutesAreBlockedByDefaultWhenAdminKeyIsUnset() {
         ServerSecurityConfig config = new ServerSecurityConfig(null, null, false, "http://localhost:8080", 100);
         assertFalse(config.matchesAdminKey(null));

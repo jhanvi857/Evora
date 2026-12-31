@@ -122,7 +122,8 @@ public class PostgresJobStore {
                 SET status        = 'RUNNING',
                     worker_id     = ?,
                     locked_until  = NOW() + (? || ' seconds')::INTERVAL,
-                    attempt_count = attempt_count + 1
+                    attempt_count = attempt_count + 1,
+                    lease_version = lease_version + 1
                 WHERE id = (
                     SELECT id FROM jobs
                     WHERE status       = 'PENDING'
@@ -182,28 +183,29 @@ public class PostgresJobStore {
         return Optional.empty();
     }
 
-    public boolean extendLock(UUID jobId, String workerId, int visibilitySeconds) {
+    public boolean extendLock(UUID jobId, String workerId, long leaseVersion, int visibilitySeconds) {
         String sql = """
                 UPDATE jobs
                 SET locked_until = NOW() + (? || ' seconds')::INTERVAL
-                WHERE id = ? AND worker_id = ? AND status = 'RUNNING'
+                WHERE id = ? AND worker_id = ? AND lease_version = ? AND status = 'RUNNING'
                 """;
         try (Connection conn = dataSource.getConnection();
              PreparedStatement stmt = conn.prepareStatement(sql)) {
             stmt.setInt(1, visibilitySeconds);
             stmt.setObject(2, jobId);
             stmt.setString(3, workerId);
+            stmt.setLong(4, leaseVersion);
             return stmt.executeUpdate() == 1;
         } catch (SQLException e) {
             throw new RuntimeException("Failed to extend lock", e);
         }
     }
 
-    public Optional<Job> completeJob(UUID jobId, String workerId) {
+    public Optional<Job> completeJob(UUID jobId, String workerId, long leaseVersion) {
         String sql = """
                 UPDATE jobs
                 SET status = 'COMPLETED', completed_at = NOW(), locked_until = NULL
-                WHERE id = ? AND worker_id = ? AND status = 'RUNNING'
+                WHERE id = ? AND worker_id = ? AND lease_version = ? AND status = 'RUNNING'
                 RETURNING *
                 """;
         try (Connection conn = dataSource.getConnection()) {
@@ -211,11 +213,13 @@ public class PostgresJobStore {
             try (PreparedStatement stmt = conn.prepareStatement(sql)) {
                 stmt.setObject(1, jobId);
                 stmt.setString(2, workerId);
+                stmt.setLong(3, leaseVersion);
                 try (ResultSet rs = stmt.executeQuery()) {
                     if (rs.next()) {
                         Job job = mapJob(rs);
                         appendJobEvent(conn, jobId, "JOB_COMPLETED", Map.of(
                                 "worker_id", workerId,
+                                "lease_version", leaseVersion,
                                 "queue", job.getQueue()
                         ));
                         conn.commit();
@@ -238,14 +242,14 @@ public class PostgresJobStore {
         }
     }
 
-    public Optional<JobStatus> failJob(UUID jobId, String workerId, String error) {
+    public Optional<JobStatus> failJob(UUID jobId, String workerId, long leaseVersion, String error) {
         String selectForUpdate = """
                 SELECT attempt_count, max_attempts, queue
                 FROM jobs
-                WHERE id = ? AND worker_id = ? AND status = 'RUNNING'
+                WHERE id = ? AND worker_id = ? AND lease_version = ? AND status = 'RUNNING'
                 FOR UPDATE
                 """;
-        String dlqSql = "UPDATE jobs SET status = 'DLQ', locked_until = NULL, last_error = ? WHERE id = ? AND worker_id = ? AND status = 'RUNNING'";
+        String dlqSql = "UPDATE jobs SET status = 'DLQ', locked_until = NULL, last_error = ? WHERE id = ? AND worker_id = ? AND lease_version = ? AND status = 'RUNNING'";
         String retrySql = """
                 UPDATE jobs
                 SET status = 'PENDING',
@@ -253,14 +257,15 @@ public class PostgresJobStore {
                     locked_until = NULL,
                     scheduled_at = NOW() + (? || ' seconds')::INTERVAL,
                     last_error = ?
-                WHERE id = ? AND worker_id = ? AND status = 'RUNNING'
+                WHERE id = ? AND worker_id = ? AND lease_version = ? AND status = 'RUNNING'
                 """;
         try (Connection conn = dataSource.getConnection()) {
             conn.setAutoCommit(false);
             try (PreparedStatement selectStmt = conn.prepareStatement(selectForUpdate)) {
                 selectStmt.setObject(1, jobId);
                 selectStmt.setString(2, workerId);
-                int attemptCount;
+                selectStmt.setLong(3, leaseVersion);
+                int currentAttempt;
                 int maxAttempts;
                 String queue;
                 try (ResultSet rs = selectStmt.executeQuery()) {
@@ -268,42 +273,50 @@ public class PostgresJobStore {
                         conn.rollback();
                         return Optional.empty();
                     }
-                    attemptCount = rs.getInt("attempt_count");
+                    currentAttempt = rs.getInt("attempt_count");
                     maxAttempts = rs.getInt("max_attempts");
                     queue = rs.getString("queue");
                 }
 
                 String safeError = error != null ? error : "Unknown error";
                 JobStatus nextStatus;
-                if (attemptCount >= maxAttempts) {
+                if (currentAttempt >= maxAttempts) {
                     try (PreparedStatement stmt = conn.prepareStatement(dlqSql)) {
                         stmt.setString(1, safeError);
                         stmt.setObject(2, jobId);
                         stmt.setString(3, workerId);
-                        stmt.executeUpdate();
+                        stmt.setLong(4, leaseVersion);
+                        if (stmt.executeUpdate() != 1) {
+                            conn.rollback();
+                            return Optional.empty();
+                        }
                     }
                     appendJobEvent(conn, jobId, "JOB_MOVED_TO_DLQ", Map.of(
                             "queue", queue,
                             "worker_id", workerId,
                             "error", safeError,
-                            "attempts", attemptCount
+                            "attempts", currentAttempt
                     ));
                     nextStatus = JobStatus.DLQ;
                 } else {
-                    int backoffSeconds = Math.min(60, Math.max(1, attemptCount) * 2);
+                    int backoffSeconds = Math.min(60, Math.max(1, currentAttempt) * 2);
                     try (PreparedStatement stmt = conn.prepareStatement(retrySql)) {
                         stmt.setInt(1, backoffSeconds);
                         stmt.setString(2, safeError);
                         stmt.setObject(3, jobId);
                         stmt.setString(4, workerId);
-                        stmt.executeUpdate();
+                        stmt.setLong(5, leaseVersion);
+                        if (stmt.executeUpdate() != 1) {
+                            conn.rollback();
+                            return Optional.empty();
+                        }
                     }
                     appendJobEvent(conn, jobId, "JOB_RETRIED", Map.of(
                             "queue", queue,
                             "worker_id", workerId,
                             "error", safeError,
                             "backoff_seconds", backoffSeconds,
-                            "attempt", attemptCount
+                            "attempt", currentAttempt
                     ));
                     nextStatus = JobStatus.PENDING;
                 }
@@ -534,6 +547,44 @@ public class PostgresJobStore {
         }
     }
 
+    public List<Map<String, Object>> getQueueStats() {
+        String sql = """
+                SELECT queue,
+                       COUNT(*) FILTER (WHERE status = 'PENDING') AS pending_count,
+                       COUNT(*) FILTER (WHERE status = 'RUNNING') AS running_count,
+                       COUNT(*) FILTER (WHERE status = 'COMPLETED') AS completed_count,
+                       COUNT(*) FILTER (WHERE status = 'COMPLETED' AND completed_at >= NOW() - INTERVAL '1 hour') AS completed_last_1h,
+                       COUNT(*) FILTER (WHERE status = 'DLQ') AS dlq_count,
+                       COUNT(*) FILTER (WHERE status = 'DLQ') AS failed_count,
+                       COUNT(*) FILTER (WHERE status = 'CANCELLED') AS cancelled_count,
+                       COALESCE(SUM(GREATEST(attempt_count - 1, 0)), 0) AS retry_count
+                FROM jobs
+                GROUP BY queue
+                ORDER BY queue ASC
+                """;
+        List<Map<String, Object>> stats = new ArrayList<>();
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement stmt = conn.prepareStatement(sql);
+             ResultSet rs = stmt.executeQuery()) {
+            while (rs.next()) {
+                Map<String, Object> row = new HashMap<>();
+                row.put("queue", rs.getString("queue"));
+                row.put("pending_count", rs.getLong("pending_count"));
+                row.put("running_count", rs.getLong("running_count"));
+                row.put("completed_count", rs.getLong("completed_count"));
+                row.put("completed_last_1h", rs.getLong("completed_last_1h"));
+                row.put("dlq_count", rs.getLong("dlq_count"));
+                row.put("failed_count", rs.getLong("failed_count"));
+                row.put("cancelled_count", rs.getLong("cancelled_count"));
+                row.put("retry_count", rs.getLong("retry_count"));
+                stats.add(row);
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Failed to compute queue stats", e);
+        }
+        return stats;
+    }
+
     public void truncateAllData() {
         String sql = "TRUNCATE TABLE jobs, job_events CASCADE";
         try (Connection conn = dataSource.getConnection();
@@ -591,6 +642,7 @@ public class PostgresJobStore {
         job.setStatus(JobStatus.valueOf(rs.getString("status")));
         job.setAttemptCount(rs.getInt("attempt_count"));
         job.setMaxAttempts(rs.getInt("max_attempts"));
+        job.setLeaseVersion(rs.getLong("lease_version"));
         job.setWorkerId(rs.getString("worker_id"));
 
         Timestamp lockedUntil = rs.getTimestamp("locked_until", (Calendar) UTC_CAL.clone());

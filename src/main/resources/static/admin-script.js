@@ -7,6 +7,25 @@ document.addEventListener("DOMContentLoaded", () => {
         purgeBtn: document.getElementById("dlq-purge")
     };
 
+    async function apiFetch(url, options = {}) {
+        const headers = new Headers(options.headers || {});
+        const storedKey = localStorage.getItem("evora_api_key");
+        if (storedKey && !headers.has("X-API-Key")) {
+            headers.set("X-API-Key", storedKey);
+        }
+        let res = await fetch(url, { ...options, headers });
+        if (res.status === 401 || res.status === 403) {
+            const prompted = window.prompt("API / Admin key required. Enter key:");
+            if (prompted && prompted.trim()) {
+                const key = prompted.trim();
+                localStorage.setItem("evora_api_key", key);
+                headers.set("X-API-Key", key);
+                res = await fetch(url, { ...options, headers });
+            }
+        }
+        return res;
+    }
+
     elements.refreshBtn.addEventListener("click", async () => {
         await Promise.all([loadStats(), loadDLQ()]);
     });
@@ -15,7 +34,7 @@ document.addEventListener("DOMContentLoaded", () => {
         elements.retryAllBtn.addEventListener("click", async () => {
             elements.retryAllBtn.disabled = true;
             try {
-                await fetch("/jobs/dlq/retry-all", { method: "POST" });
+                await apiFetch("/jobs/dlq/retry-all", { method: "POST" });
             } finally {
                 elements.retryAllBtn.disabled = false;
                 await Promise.all([loadStats(), loadDLQ()]);
@@ -30,7 +49,7 @@ document.addEventListener("DOMContentLoaded", () => {
             }
             elements.purgeBtn.disabled = true;
             try {
-                await fetch("/jobs/dlq/purge", { method: "POST" });
+                await apiFetch("/jobs/dlq/purge", { method: "POST" });
             } finally {
                 elements.purgeBtn.disabled = false;
                 await Promise.all([loadStats(), loadDLQ()]);
@@ -53,7 +72,7 @@ document.addEventListener("DOMContentLoaded", () => {
         target.textContent = "Retrying...";
 
         try {
-            await fetch(`/jobs/${jobId}/retry`, { method: "POST" });
+            await apiFetch(`/jobs/${jobId}/retry`, { method: "POST" });
         } finally {
             await Promise.all([loadStats(), loadDLQ()]);
         }
@@ -66,7 +85,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     async function loadStats() {
         try {
-            const response = await fetch("/queues/stats");
+            const response = await apiFetch("/queues/stats");
             if (!response.ok) {
                 throw new Error("Failed to load queue stats");
             }
@@ -104,7 +123,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     async function loadDLQ() {
         try {
-            const response = await fetch("/jobs/dlq");
+            const response = await apiFetch("/jobs/dlq");
             if (!response.ok) {
                 throw new Error("Failed to load DLQ");
             }

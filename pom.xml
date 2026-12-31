@@ -4,10 +4,10 @@
     <modelVersion>4.0.0</modelVersion>
 
     <groupId>com.evora</groupId>
-    <artifactId>evora-oms</artifactId>
+    <artifactId>evora</artifactId>
     <version>1.0.0</version>
     <packaging>jar</packaging>
-    <name>Evora Order Management System</name>
+    <name>Evora Distributed Job Queue</name>
 
     <properties>
         <maven.compiler.source>17</maven.compiler.source>
@@ -16,7 +16,6 @@
         <jackson.version>2.16.1</jackson.version>
         <postgresql.version>42.7.4</postgresql.version>
         <hikari.version>5.1.0</hikari.version>
-        <mongodb.version>4.11.1</mongodb.version>
     </properties>
 
     <dependencies>
@@ -63,13 +62,6 @@
             <version>${hikari.version}</version>
         </dependency>
 
-        <!-- MongoDB Read Side -->
-        <dependency>
-            <groupId>org.mongodb</groupId>
-            <artifactId>mongodb-driver-sync</artifactId>
-            <version>${mongodb.version}</version>
-        </dependency>
-
         <!-- Environment Variable Support -->
         <dependency>
             <groupId>io.github.cdimascio</groupId>
@@ -114,6 +106,40 @@
                     <source>${maven.compiler.source}</source>
                     <target>${maven.compiler.target}</target>
                 </configuration>
+            </plugin>
+
+            <!-- Maven JAR Plugin -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <version>3.4.1</version>
+                <configuration>
+                    <archive>
+                        <manifest>
+                            <mainClass>com.evora.EvoraApplication</mainClass>
+                        </manifest>
+                    </archive>
+                </configuration>
+            </plugin>
+
+            <!-- Copy Dependencies for Docker / Standalone JAR -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <version>3.6.1</version>
+                <executions>
+                    <execution>
+                        <id>copy-dependencies</id>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>copy-dependencies</goal>
+                        </goals>
+                        <configuration>
+                            <outputDirectory>${project.build.directory}/libs</outputDirectory>
+                            <includeScope>runtime</includeScope>
+                        </configuration>
+                    </execution>
+                </executions>
             </plugin>
 
             <!-- Exec Maven Plugin -->

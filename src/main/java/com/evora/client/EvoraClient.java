@@ -109,21 +109,39 @@ public class EvoraClient {
         throw new IOException("Poll request failed with status " + response.statusCode());
     }
 
-    public boolean heartbeat(String jobId, String workerId) throws IOException, InterruptedException {
+    public enum HeartbeatResult {
+        RENEWED,
+        EVICTED,
+        TRANSIENT_ERROR
+    }
+
+    public HeartbeatResult heartbeat(String jobId, String workerId, long leaseVersion) throws IOException, InterruptedException {
         String url = baseUrl + "/jobs/" + encodePathSegment(jobId) + "/heartbeat";
-        String body = objectMapper.writeValueAsString(Map.of("worker_id", workerId));
+        String body = objectMapper.writeValueAsString(Map.of(
+                "worker_id", workerId,
+                "lease_version", leaseVersion));
         HttpRequest request = requestBuilder(url)
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body))
                 .build();
 
         HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-        return response.statusCode() == 200;
+        if (response.statusCode() == 200) {
+            return HeartbeatResult.RENEWED;
+        }
+        String responseBody = response.body();
+        if ((response.statusCode() == 400 || response.statusCode() == 404 || response.statusCode() == 409)
+                && responseBody != null && responseBody.contains("JOB_EVICTED")) {
+            return HeartbeatResult.EVICTED;
+        }
+        return HeartbeatResult.TRANSIENT_ERROR;
     }
 
-    public boolean complete(String jobId, String workerId) throws IOException, InterruptedException {
+    public boolean complete(String jobId, String workerId, long leaseVersion) throws IOException, InterruptedException {
         String url = baseUrl + "/jobs/" + encodePathSegment(jobId) + "/complete";
-        String body = objectMapper.writeValueAsString(Map.of("worker_id", workerId));
+        String body = objectMapper.writeValueAsString(Map.of(
+                "worker_id", workerId,
+                "lease_version", leaseVersion));
         HttpRequest request = requestBuilder(url)
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body))
@@ -133,10 +151,11 @@ public class EvoraClient {
         return response.statusCode() == 200;
     }
 
-    public boolean fail(String jobId, String workerId, String error) throws IOException, InterruptedException {
+    public boolean fail(String jobId, String workerId, long leaseVersion, String error) throws IOException, InterruptedException {
         String url = baseUrl + "/jobs/" + encodePathSegment(jobId) + "/fail";
         String body = objectMapper.writeValueAsString(Map.of(
                 "worker_id", workerId,
+                "lease_version", leaseVersion,
                 "error", error != null ? error : "Unknown error"));
         HttpRequest request = requestBuilder(url)
                 .header("Content-Type", "application/json")

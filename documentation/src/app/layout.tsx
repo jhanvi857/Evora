@@ -24,7 +24,7 @@ const mono = JetBrains_Mono({
 
 export const metadata: Metadata = {
   title: "Evora - Distributed Job Queue & Workload Fabric",
-  description: "-grade distributed job queue engine built on PostgreSQL FOR UPDATE SKIP LOCKED, Transactional Outbox, Event Sourcing, and CQRS.",
+  description: "Distributed job queue engine built on PostgreSQL FOR UPDATE SKIP LOCKED, monotonic lease fencing, and a transactional job_events audit log.",
 };
 
 export default function RootLayout({

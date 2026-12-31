@@ -46,13 +46,40 @@ public class PostgresJobStoreSqlTest {
         DataSource ds = mockDataSource(executedSql, connectionCount, false);
         PostgresJobStore store = new PostgresJobStore(ds);
 
-        Optional<JobStatus> outcome = store.failJob(UUID.randomUUID(), "worker-1", "boom");
+        Optional<JobStatus> outcome = store.failJob(UUID.randomUUID(), "worker-1", 1L, "boom");
         assertTrue(outcome.isEmpty());
         assertEquals(1, connectionCount.get(), "failJob must only open one connection to avoid pool deadlock");
         assertEquals(1, executedSql.size());
         String sql = executedSql.get(0);
-        assertTrue(sql.contains("WHERE id = ? AND worker_id = ? AND status = 'RUNNING'"));
+        assertTrue(sql.contains("WHERE id = ? AND worker_id = ? AND lease_version = ? AND status = 'RUNNING'"));
         assertTrue(sql.contains("FOR UPDATE"));
+    }
+
+    @Test
+    void extendLockAndCompleteJobFenceOnLeaseVersion() {
+        List<String> executedSql = new ArrayList<>();
+        DataSource ds = mockDataSource(executedSql, new AtomicInteger(0), false);
+        PostgresJobStore store = new PostgresJobStore(ds);
+
+        assertFalse(store.extendLock(UUID.randomUUID(), "worker-1", 2L, 30));
+        assertTrue(store.completeJob(UUID.randomUUID(), "worker-1", 2L).isEmpty());
+        assertEquals(2, executedSql.size());
+        assertTrue(executedSql.get(0).contains("WHERE id = ? AND worker_id = ? AND lease_version = ? AND status = 'RUNNING'"));
+        assertTrue(executedSql.get(1).contains("WHERE id = ? AND worker_id = ? AND lease_version = ? AND status = 'RUNNING'"));
+    }
+
+    @Test
+    void getQueueStatsQueriesPostgresDirectly() {
+        List<String> executedSql = new ArrayList<>();
+        DataSource ds = mockDataSource(executedSql, new AtomicInteger(0), false);
+        PostgresJobStore store = new PostgresJobStore(ds);
+
+        assertTrue(store.getQueueStats().isEmpty());
+        assertEquals(1, executedSql.size());
+        String sql = executedSql.get(0);
+        assertTrue(sql.contains("FROM jobs"));
+        assertTrue(sql.contains("dlq_count"));
+        assertTrue(sql.contains("GROUP BY queue"));
     }
 
     @Test
@@ -152,6 +179,7 @@ public class PostgresJobStoreSqlTest {
                         case "max_attempts" -> 3;
                         default -> 0;
                     };
+                    case "getLong" -> 0L;
                     case "getTimestamp" -> "scheduled_at".equals(args[0]) || "created_at".equals(args[0]) ? now : null;
                     case "close" -> null;
                     default -> null;

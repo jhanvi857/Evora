@@ -18,9 +18,9 @@ export const DOC_NAVIGATION: NavCategory[] = [
     category: "1. Architecture & Topology",
     items: [
       { title: "Lock-Free SKIP LOCKED Mechanics", slug: "lock-mechanics" },
-      { title: "Transactional Outbox & Zero Dual-Write", slug: "transactional-outbox" },
+      { title: "Transactional Audit Log & Zero Dual-Write", slug: "transactional-outbox" },
       { title: "Worker Fencing & API Security", slug: "worker-fencing" },
-      { title: "CQRS & MongoDB Read Model", slug: "cqrs-telemetry" },
+      { title: "PostgreSQL Queue Telemetry", slug: "cqrs-telemetry" },
     ],
   },
   {
@@ -130,17 +130,16 @@ Because completed and running jobs are excluded from the index tree, the index s
 
   "transactional-outbox": {
     id: "transactional-outbox",
-    title: "Transactional Outbox & Zero Dual-Write",
+    title: "Transactional Audit Log & Zero Dual-Write",
     category: "1. Architecture & Topology",
     slug: "transactional-outbox",
-    description: "Eliminating dual-write anomalies by combining business state mutations and job enqueues into a single ACID transaction.",
+    description: "Eliminating dual-write anomalies by combining business state mutations, job enqueues, and audit events into a single ACID transaction.",
     toc: [
       { id: "the-dual-write-vulnerability", text: "The Dual-Write Vulnerability", level: 2 },
-      { id: "evora-outbox-pattern", text: "Evora Outbox Architecture", level: 2 },
-      { id: "outbox-relay-loop", text: "OutboxRelay Polling Engine", level: 2 },
+      { id: "evora-audit-log", text: "Evora Transactional Audit Log", level: 2 },
     ],
     content: `
-# Transactional Outbox & Zero Dual-Write
+# Transactional Audit Log & Zero Dual-Write
 
 When using external message brokers (RabbitMQ, Redis, AWS SQS), applications must write business records to the database AND publish an event/job to the broker. This two-phase operation inevitably fails under network splits, leading to **phantom jobs or dropped events**.
 
@@ -152,45 +151,29 @@ When using external message brokers (RabbitMQ, Redis, AWS SQS), applications mus
 Result: Order exists in SQL, but payment worker never triggers!
 \`\`\`
 
-## Evora Outbox Architecture
+## Evora Transactional Audit Log
 
-With Evora, your business write and your background job submission occur in the **exact same database transaction**:
+With Evora, your job mutation and its lifecycle audit event occur in the **exact same database transaction**:
 
 \`\`\`sql
 BEGIN;
 
--- 1. Mutate business state
-INSERT INTO orders (id, user_id, amount, status) 
-VALUES ('ord_9912', 'usr_42', 299.99, 'CREATED');
+-- 1. Mutate job state
+INSERT INTO jobs (id, idempotency_key, queue, priority, payload, status)
+VALUES (...);
 
--- 2. Append outbox event in the exact same commit
-INSERT INTO job_events (job_id, event_type, payload, published)
+-- 2. Append immutable audit log entry in the exact same commit
+INSERT INTO job_events (job_id, event_type, payload)
 VALUES (
   gen_random_uuid(),
   'JOB_SUBMITTED',
-  '{"queue": "critical", "priority": 1}'::jsonb,
-  FALSE
+  '{"queue": "critical", "priority": 1}'::jsonb
 );
 
 COMMIT;
 \`\`\`
 
-If the database commits, both the job and the event row exist. If the database rolls back, neither exists. **Dual-write bugs are eliminated.**
-
-## OutboxRelay Polling Engine
-
-The Java \`OutboxRelay\` daemon thread polls unpublished rows with \`FOR UPDATE SKIP LOCKED\`:
-
-\`\`\`sql
-SELECT id, event_type, payload
-FROM job_events
-WHERE published = FALSE
-ORDER BY id ASC
-LIMIT 100
-FOR UPDATE SKIP LOCKED;
-\`\`\`
-
-Each event is projected to MongoDB via \`JobProjector\` (deduplicated by \`job_events.id\` in \`processed_outbox_events\`), followed by \`UPDATE job_events SET published = TRUE WHERE id = ?\` in the same relay transaction.
+If the database commits, both the job and the audit event row exist. If the database rolls back, neither exists. **Dual-write bugs are eliminated.**
 `,
   },
 
@@ -199,7 +182,7 @@ Each event is projected to MongoDB via \`JobProjector\` (deduplicated by \`job_e
     title: "Worker Fencing & API Security",
     category: "1. Architecture & Topology",
     slug: "worker-fencing",
-    description: "Fencing stale workers with worker_id + RUNNING checks, API/admin key auth, and per-IP rate limiting.",
+    description: "Fencing stale workers with monotonic lease_version + worker_id + RUNNING checks, API/admin key auth, and bounded rate limiting.",
     toc: [
       { id: "stale-worker-fencing", text: "Stale-Worker Fencing", level: 2 },
       { id: "api-and-admin-auth", text: "API & Admin Key Authentication", level: 2 },
@@ -208,70 +191,45 @@ Each event is projected to MongoDB via \`JobProjector\` (deduplicated by \`job_e
     content: `
 # Worker Fencing & API Security
 
-Distributed queues face split-brain hazards when a worker stalls (e.g., long GC pause), loses its lease, and later attempts to complete or fail a job that another worker has already claimed.
+Distributed queues face split-brain hazards when a worker stalls (e.g., long GC pause), loses its lease, and later attempts to complete or fail a job that another worker (or the same worker on a later retry) has already claimed.
 
 ## Stale-Worker Fencing
 
-Every state transition in \`PostgresJobStore\` (\`extendLock\`, \`completeJob\`, \`failJob\`) enforces:
+Every claim atomically increments a monotonic \`lease_version\` that never resets (even across DLQ retries). Every state transition in \`PostgresJobStore\` (\`extendLock\`, \`completeJob\`, \`failJob\`) enforces:
 
 \`\`\`sql
-WHERE id = ? AND worker_id = ? AND status = 'RUNNING'
+WHERE id = ? AND worker_id = ? AND lease_version = ? AND status = 'RUNNING'
 \`\`\`
 
-If the lease expired and \`VisibilityTimeoutSweeper\` requeued the job to another worker, the stale worker's \`/complete\`, \`/fail\`, or \`/heartbeat\` updates 0 rows and is rejected with \`JOB_EVICTED\`. Meanwhile, \`EvoraWorker\` interrupts its handler thread when a heartbeat fails and discards the result.
+If the lease expired and \`VisibilityTimeoutSweeper\` requeued the job, the stale worker's \`/complete\`, \`/fail\`, or \`/heartbeat\` updates 0 rows and is rejected with \`JOB_EVICTED\`. Meanwhile, \`EvoraWorker\` interrupts its handler thread when a heartbeat returns \`JOB_EVICTED\` and discards the result.
 
 ## API & Admin Key Authentication
 
-\`HttpOrderServer\` supports constant-time \`X-API-Key\` and \`Authorization: Bearer <token>\` verification configured via \`EVORA_API_KEY\` and \`EVORA_ADMIN_KEY\`. Destructive endpoints (\`/admin/reset\`, \`/jobs/dlq/purge\`) require admin credentials and fail closed (\`403 Forbidden\`) unless \`EVORA_ADMIN_KEY\` is provided or \`EVORA_ALLOW_INSECURE_ADMIN=true\` is explicitly set for local dev.
+\`HttpServer\` supports constant-time \`X-API-Key\` and \`Authorization: Bearer <token>\` verification configured via \`EVORA_API_KEY\` and \`EVORA_ADMIN_KEY\`. Auth is enabled by default (if \`EVORA_API_KEY\` is unset, an ephemeral key is generated at startup). Destructive endpoints (\`/admin/reset\`, \`/jobs/dlq/purge\`) require admin credentials and fail closed (\`403 Forbidden\`).
 
 ## Rate Limiting & Payload Bounds
 
-Requests are protected by a per-IP token-bucket rate limiter (\`429 Too Many Requests\`), strict UUID path validation (\`400 Bad Request\`), and a 512 KB UTF-8 payload size limit.
+Requests are protected by a bounded token-bucket rate limiter (\`429 Too Many Requests\`), strict UUID path validation (\`400 Bad Request\`), and a 512 KB UTF-8 payload size limit.
 `,
   },
 
   "cqrs-telemetry": {
     id: "cqrs-telemetry",
-    title: "CQRS & MongoDB Read Model",
+    title: "PostgreSQL Queue Telemetry",
     category: "1. Architecture & Topology",
     slug: "cqrs-telemetry",
-    description: "Separating high-frequency queue write operations from analytical monitoring queries.",
+    description: "Computing consistent per-queue counters and DLQ metrics directly from PostgreSQL.",
     toc: [
-      { id: "cqrs-separation", text: "Command vs. Query Responsibility", level: 2 },
-      { id: "mongo-projection-pipeline", text: "MongoDB Projection Pipeline", level: 2 },
-      { id: "zero-lock-contention", text: "Zero Contention Analytical Dashboards", level: 2 },
+      { id: "direct-postgres-stats", text: "Direct PostgreSQL Stats", level: 2 },
     ],
     content: `
-# CQRS & MongoDB Read Model
+# PostgreSQL Queue Telemetry
 
-High-throughput distributed queuing creates heavy write churn (10,000+ row locks and updates per second). Running operational analytics (e.g. queue throughput area charts, hourly error rates, status distributions) on PostgreSQL degrades worker poll latency.
+Queue counters (\`pending_count\`, \`running_count\`, \`completed_count\`, \`completed_last_1h\`, \`dlq_count\`, \`cancelled_count\`, \`retry_count\`) are computed directly from the PostgreSQL \`jobs\` table via \`PostgresJobStore.getQueueStats()\`.
 
-## Command vs. Query Responsibility
+## Direct PostgreSQL Stats
 
-Evora strictly segregates operational commands from analytical queries:
-* **Command Side (PostgreSQL)**: Handles job submissions, SKIP LOCKED claims, lease extensions, and immutable event appending.
-* **Query Side (MongoDB)**: Maintains denormalized, query-optimized views for the Operations Console and developer APIs.
-
-## MongoDB Projection Pipeline
-
-\`OutboxRelay\` reads unpublished \`job_events\` rows and invokes \`JobProjector.projectEvent(eventId, eventType, payload)\`, which deduplicates by \`eventId\` in \`processed_outbox_events\` before incrementing \`queue_stats\`:
-
-\`\`\`java
-UpdateResult dedup = processedOutboxEvents.updateOne(
-    Filters.eq("_id", eventId),
-    Updates.combine(
-        Updates.setOnInsert("_id", eventId),
-        Updates.setOnInsert("event_type", eventType),
-        Updates.setOnInsert("processed_at", now)),
-    new UpdateOptions().upsert(true));
-if (dedup.getUpsertedId() == null) {
-    return; // Already applied (at-least-once redelivery)
-}
-\`\`\`
-
-## Zero Contention Analytical Dashboards
-
-Because the Operations Console reads metrics exclusively from MongoDB \`queue_stats\`, operators can refresh dashboards without placing read locks on the PostgreSQL \`jobs\` table.
+Computing stats directly from \`jobs\` guarantees zero drift on DLQ retries, purges, and crash recovery—without requiring an external projection store or distributed transaction.
 `,
   },
 
@@ -870,24 +828,24 @@ Marks a \`RUNNING\` job finished when \`worker_id\` matches the active leasehold
 Records an error for a \`RUNNING\` job held by \`worker_id\`. Schedules a retry with backoff or moves the job to \`DLQ\` once \`attempt_count >= max_attempts\`.
 
 ## GET /api/v1/queues/stats
-Returns projected queue counters from MongoDB \`queue_stats\`.
+Returns per-queue counters computed from PostgreSQL \`jobs\`.
 `,
   },
 
   "event-catalog": {
     id: "event-catalog",
-    title: "Outbox Event Schema Catalog",
+    title: "Audit Event Schema Catalog",
     category: "5. API & SDK Reference",
     slug: "event-catalog",
-    description: "Catalog of all job lifecycle events persisted in job_events and projected by OutboxRelay.",
+    description: "Catalog of all job lifecycle audit events persisted in job_events.",
     toc: [
       { id: "job-lifecycle-events", text: "Job Lifecycle Events", level: 2 },
       { id: "dlq-and-recovery-events", text: "DLQ & Recovery Events", level: 2 },
     ],
     content: `
-# Outbox Event Schema Catalog
+# Audit Event Schema Catalog
 
-Evora appends every state transition to \`job_events\` in the same PostgreSQL transaction as the \`jobs\` mutation, and \`OutboxRelay\` projects them to MongoDB \`queue_stats\`.
+Evora appends every state transition to \`job_events\` in the same PostgreSQL transaction as the \`jobs\` mutation.
 
 ## Job Lifecycle Events
 

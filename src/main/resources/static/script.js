@@ -35,13 +35,41 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    function escapeHtml(value) {
+        return String(value ?? "")
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#39;");
+    }
+
+    async function apiFetch(url, options = {}) {
+        const headers = new Headers(options.headers || {});
+        const storedKey = localStorage.getItem('evora_api_key');
+        if (storedKey && !headers.has('X-API-Key')) {
+            headers.set('X-API-Key', storedKey);
+        }
+        let res = await fetch(url, { ...options, headers });
+        if (res.status === 401 || res.status === 403) {
+            const prompted = window.prompt('API / Admin key required. Enter key:');
+            if (prompted && prompted.trim()) {
+                const key = prompted.trim();
+                localStorage.setItem('evora_api_key', key);
+                headers.set('X-API-Key', key);
+                res = await fetch(url, { ...options, headers });
+            }
+        }
+        return res;
+    }
+
     // Reset Data Button
     const btnReset = document.getElementById('btn-reset-db');
     if (btnReset) {
         btnReset.addEventListener('click', async () => {
             if (!confirm('Are you sure you want to reset all jobs, events, and telemetry stats?')) return;
             try {
-                const res = await fetch('/admin/reset', { method: 'POST' });
+                const res = await apiFetch('/admin/reset', { method: 'POST' });
                 if (res.ok) {
                     alert('Data purged cleanly!');
                     refreshDashboard();
@@ -141,7 +169,7 @@ document.addEventListener('DOMContentLoaded', () => {
     async function refreshDashboard() {
         try {
             // Fetch stats telemetry
-            const statsRes = await fetch('/queues/stats');
+            const statsRes = await apiFetch('/queues/stats');
             const statsData = statsRes.ok ? await statsRes.json() : [];
 
             let critical = 0, defaultCount = 0, bulk = 0;
@@ -156,7 +184,7 @@ document.addEventListener('DOMContentLoaded', () => {
             document.getElementById('kpi-bulk').textContent = bulk;
 
             // Fetch system jobs
-            const jobsRes = await fetch('/system/jobs');
+            const jobsRes = await apiFetch('/system/jobs');
             const jobs = jobsRes.ok ? await jobsRes.json() : [];
 
             let pending = 0, running = 0, completed = 0, dlq = 0;
@@ -209,21 +237,29 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        tbody.innerHTML = filtered.map(j => `
-            <tr onclick="inspectJobModal('${j.id}')">
-                <td class="font-mono text-cyan">${j.id.substring(0, 8)}...</td>
-                <td><span class="badge ${j.queue === 'critical' ? 'badge-critical' : j.queue === 'bulk' ? 'badge-bulk' : 'badge-default'}">${j.queue}</span></td>
-                <td>P${j.priority}</td>
-                <td><span class="badge ${j.status === 'COMPLETED' ? 'badge-default' : j.status === 'DLQ' ? 'badge-danger' : j.status === 'RUNNING' ? 'badge-default' : 'tag'}">${j.status}</span></td>
-                <td>${j.attemptCount}/${j.maxAttempts}</td>
-                <td class="font-mono">${j.workerId || 'unassigned'}</td>
-                <td class="text-muted">${j.scheduledAt ? new Date(j.scheduledAt).toLocaleTimeString() : 'N/A'}</td>
+        tbody.innerHTML = filtered.map(j => {
+            const id = escapeHtml(j.id);
+            const queue = escapeHtml(j.queue);
+            const status = escapeHtml(j.status);
+            const workerId = escapeHtml(j.workerId || 'unassigned');
+            const queueBadge = j.queue === 'critical' ? 'badge-critical' : j.queue === 'bulk' ? 'badge-bulk' : 'badge-default';
+            const statusBadge = j.status === 'COMPLETED' ? 'badge-default' : j.status === 'DLQ' ? 'badge-danger' : j.status === 'RUNNING' ? 'badge-default' : 'tag';
+            return `
+            <tr onclick="inspectJobModal('${id}')">
+                <td class="font-mono text-cyan">${escapeHtml(String(j.id || '').substring(0, 8))}...</td>
+                <td><span class="badge ${queueBadge}">${queue}</span></td>
+                <td>P${Number(j.priority || 0)}</td>
+                <td><span class="badge ${statusBadge}">${status}</span></td>
+                <td>${Number(j.attemptCount || 0)}/${Number(j.maxAttempts || 0)}</td>
+                <td class="font-mono">${workerId}</td>
+                <td class="text-muted">${j.scheduledAt ? escapeHtml(new Date(j.scheduledAt).toLocaleTimeString()) : 'N/A'}</td>
                 <td>
-                    <button onclick="event.stopPropagation(); inspectJobModal('${j.id}')" class="btn btn-sm btn-secondary">Inspect</button>
-                    ${j.status === 'DLQ' ? `<button onclick="event.stopPropagation(); retryJob('${j.id}')" class="btn btn-sm btn-success">Retry</button>` : ''}
+                    <button onclick="event.stopPropagation(); inspectJobModal('${id}')" class="btn btn-sm btn-secondary">Inspect</button>
+                    ${j.status === 'DLQ' ? `<button onclick="event.stopPropagation(); retryJob('${id}')" class="btn btn-sm btn-success">Retry</button>` : ''}
                 </td>
             </tr>
-        `).join('');
+        `;
+        }).join('');
     }
 
     // Refresh DLQ Table
@@ -232,7 +268,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!tbody) return;
 
         try {
-            const res = await fetch('/jobs/dlq');
+            const res = await apiFetch('/jobs/dlq');
             const dlqJobs = res.ok ? await res.json() : [];
 
             if (dlqJobs.length === 0) {
@@ -240,17 +276,22 @@ document.addEventListener('DOMContentLoaded', () => {
                 return;
             }
 
-            tbody.innerHTML = dlqJobs.map(j => `
+            tbody.innerHTML = dlqJobs.map(j => {
+                const id = escapeHtml(j.id);
+                const queue = escapeHtml(j.queue);
+                const lastError = escapeHtml(j.lastError || 'Max retries exhausted');
+                return `
                 <tr>
-                    <td class="font-mono text-cyan">${j.id}</td>
-                    <td><span class="badge badge-critical">${j.queue}</span></td>
-                    <td>${j.attemptCount}/${j.maxAttempts}</td>
-                    <td class="font-mono text-danger">${j.lastError || 'Max retries exhausted'}</td>
+                    <td class="font-mono text-cyan">${id}</td>
+                    <td><span class="badge badge-critical">${queue}</span></td>
+                    <td>${Number(j.attemptCount || 0)}/${Number(j.maxAttempts || 0)}</td>
+                    <td class="font-mono text-danger">${lastError}</td>
                     <td>
-                        <button onclick="retryJob('${j.id}')" class="btn btn-sm btn-success">Retry Job</button>
+                        <button onclick="retryJob('${id}')" class="btn btn-sm btn-success">Retry Job</button>
                     </td>
                 </tr>
-            `).join('');
+            `;
+            }).join('');
         } catch (err) {
             console.error('Failed to load DLQ jobs:', err);
         }
@@ -310,7 +351,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             try {
-                const res = await fetch('/jobs', {
+                const res = await apiFetch('/jobs', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ queue, priority, payload: parsedPayload, idempotencyKey })
@@ -340,13 +381,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
         // DLQ Buttons
         document.getElementById('dlq-retry-all')?.addEventListener('click', async () => {
-            const res = await fetch('/jobs/dlq/retry-all', { method: 'POST' });
+            const res = await apiFetch('/jobs/dlq/retry-all', { method: 'POST' });
             if (res.ok) refreshDashboard();
         });
 
         document.getElementById('dlq-purge')?.addEventListener('click', async () => {
             if (!confirm('Purge all DLQ jobs?')) return;
-            const res = await fetch('/jobs/dlq/purge', { method: 'POST' });
+            const res = await apiFetch('/jobs/dlq/purge', { method: 'POST' });
             if (res.ok) refreshDashboard();
         });
     }
@@ -370,14 +411,14 @@ document.addEventListener('DOMContentLoaded', () => {
             const key = 'CHAOS-DUP-' + Date.now();
 
             appendLog(`Dispatching Job 1 (Key: ${key})...`);
-            await fetch('/jobs', {
+            await apiFetch('/jobs', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ queue: 'default', priority: 5, idempotencyKey: key, payload: { test: 'idempotency' } })
             });
 
             appendLog(`Dispatching Duplicate Job 2 (Key: ${key})...`);
-            const res2 = await fetch('/jobs', {
+            const res2 = await apiFetch('/jobs', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ queue: 'default', priority: 5, idempotencyKey: key, payload: { test: 'idempotency' } })
@@ -396,7 +437,7 @@ document.addEventListener('DOMContentLoaded', () => {
             logContent.textContent = '';
             appendLog('Starting Worker Failure & DLQ Escalation Test...');
 
-            const res = await fetch('/jobs', {
+            const res = await apiFetch('/jobs', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ queue: 'critical', priority: 1, payload: { action: 'FAIL_SIMULATION' } })
@@ -408,7 +449,7 @@ document.addEventListener('DOMContentLoaded', () => {
             appendLog('Simulating worker processing failure across max retries...');
             for (let i = 1; i <= 3; i++) {
                 appendLog(`Simulating Worker Failure Attempt #${i}...`);
-                await fetch(`/jobs/${jobId}/fail`, {
+                await apiFetch(`/jobs/${jobId}/fail`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ worker_id: 'chaos-worker', error: `Simulated Crash #${i}` })
@@ -416,7 +457,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             appendLog('Checking if job escalated to DLQ...');
-            const finalRes = await fetch(`/jobs/${jobId}`);
+            const finalRes = await apiFetch(`/jobs/${jobId}`);
             const finalJob = await finalRes.json();
 
             if (finalJob.status === 'DLQ') {
@@ -432,7 +473,7 @@ document.addEventListener('DOMContentLoaded', () => {
             appendLog('Starting Visibility Timeout Sweeper Test...');
             appendLog('Submitting job and polling without sending heartbeats...');
 
-            const res = await fetch('/jobs', {
+            const res = await apiFetch('/jobs', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ queue: 'default', priority: 5, payload: { test: 'slow_worker' } })
@@ -468,7 +509,7 @@ async function inspectJobModal(jobId) {
     if (!modal) return;
 
     try {
-        const res = await fetch(`/jobs/${jobId}`);
+        const res = await apiFetch(`/jobs/${jobId}`);
         if (!res.ok) return;
         const job = await res.json();
 
@@ -487,7 +528,7 @@ async function inspectJobModal(jobId) {
 
 async function retryJob(jobId) {
     try {
-        const res = await fetch(`/jobs/${jobId}/retry`, { method: 'POST' });
+        const res = await apiFetch(`/jobs/${jobId}/retry`, { method: 'POST' });
         if (res.ok) {
             alert('Job retried successfully!');
             location.reload();

@@ -34,7 +34,7 @@ export default function LandingPage() {
           </h1>
 
           <p className="mt-8 text-base sm:text-lg text-[#a89d96] max-w-2xl mx-auto font-sans leading-[1.85]">
-            Eliminate Redis and RabbitMQ operational overhead. Execute atomic, non-blocking queue polling, transactional outbox relays, and lease-based crash recovery inside your existing database.
+            Eliminate Redis and RabbitMQ operational overhead. Execute atomic, non-blocking queue polling, transactional audit logging, and lease-based crash recovery inside your existing database.
           </p>
 
           {/* CTA Buttons */}
@@ -103,10 +103,10 @@ export default function LandingPage() {
                 <Database className="w-4 h-4" />
               </div>
               <h3 className="font-display font-semibold text-base text-white mb-2">
-                Transactional Outbox
+                Transactional Audit Log
               </h3>
               <p className="text-[#a89d96] text-xs leading-[1.8]">
-                Enqueue tasks in the exact same SQL transaction as your business records. 100% dual-write proof.
+                Enqueue tasks and record lifecycle events in the exact same SQL transaction. 100% dual-write proof.
               </p>
             </div>
 
@@ -115,10 +115,10 @@ export default function LandingPage() {
                 <Layers className="w-4 h-4" />
               </div>
               <h3 className="font-display font-semibold text-base text-white mb-2">
-                CQRS Projections
+                PostgreSQL Queue Telemetry
               </h3>
               <p className="text-[#a89d96] text-xs leading-[1.8]">
-                PostgreSQL write engine decoupled from MongoDB read telemetry models for zero-contention dashboards.
+                Consistent per-queue counters and DLQ metrics computed directly from PostgreSQL without projection drift.
               </p>
             </div>
 
@@ -144,21 +144,21 @@ export default function LandingPage() {
                 5-Minute Production Quickstart
               </h2>
               <p className="text-[#a89d96] text-sm mt-2 leading-relaxed">
-                Launch the PostgreSQL/MongoDB cluster and run the multi-threaded Java Client SDK demo.
+                Launch PostgreSQL and run the multi-threaded Java Client SDK demo.
               </p>
             </div>
 
             <CodeBlock
               filename="Terminal Quickstart"
               language="bash"
-              code={`# 1. Launch PostgreSQL & MongoDB cluster
+              code={`# 1. Launch PostgreSQL
 docker-compose up -d
 
 # 2. Compile & start Evora Distributed Queue Engine
-mvn clean compile exec:java -Dexec.mainClass="com.evora.EvoraApplication"
+EVORA_API_KEY=dev-secret mvn clean compile exec:java -Dexec.mainClass="com.evora.EvoraApplication"
 
 # 3. Run multi-threaded Client SDK worker demo
-mvn exec:java -Dexec.mainClass="com.evora.demo.EvoraWorkerDemo"`}
+EVORA_API_KEY=dev-secret mvn exec:java -Dexec.mainClass="com.evora.demo.EvoraWorkerDemo"`}
             />
           </div>
         </section>
